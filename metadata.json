@@ -1,0 +1,8 @@
+{
+  "name": "ZRust",
+  "description": "High-speed Android file and archive manager modeled after ZArchiver, featuring Shizuku privileged access, multi-format compression, zero-copy binary indexing, and an AMOLED dark interface.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
