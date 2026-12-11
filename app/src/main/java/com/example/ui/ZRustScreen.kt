@@ -67,6 +67,7 @@ import androidx.compose.material.icons.filled.PieChart
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.DropdownMenu
@@ -154,6 +155,7 @@ import com.example.ui.components.OperationProgressDialog
 import com.example.ui.components.PropertiesDialog
 import com.example.ui.components.QuickJumpDrawerSheet
 import com.example.ui.components.RenameDialog
+import com.example.ui.components.SettingsSheet
 import com.example.ui.theme.AmberFolder
 import com.example.ui.theme.AmoledBlack
 import com.example.ui.theme.CharcoalTopBar
@@ -167,6 +169,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningAmber
 import com.example.ui.theme.ZArchiverGreen
+import com.example.update.AppUpdateStatus
 import com.example.viewmodel.ZRustViewModel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
@@ -476,14 +479,34 @@ fun ZRustScreen(
                             )
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "v${BuildConfig.VERSION_NAME}",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                color = TextSecondary,
-                                fontSize = 11.sp
-                            ),
-                            modifier = Modifier.testTag("app_version_badge")
-                        )
+                        val hasPendingUpdate = uiState.appUpdateStatus is AppUpdateStatus.UpdateAvailable ||
+                            uiState.appUpdateStatus is AppUpdateStatus.Downloaded
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { viewModel.setShowSettings(true) }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .testTag("app_version_badge")
+                        ) {
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (hasPendingUpdate) ZArchiverGreen else TextSecondary,
+                                    fontWeight = if (hasPendingUpdate) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 11.sp
+                                )
+                            )
+                            if (hasPendingUpdate) {
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(ZArchiverGreen)
+                                )
+                            }
+                        }
                         Spacer(modifier = Modifier.weight(1f))
                         IconButton(
                             onClick = { viewModel.setSearchActive(true) },
@@ -555,6 +578,32 @@ fun ZRustScreen(
                                         showMoreMenu = false
                                         viewModel.setShowDiagnostics(true)
                                     }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Settings & Updates", color = TextPrimary) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.Settings,
+                                            contentDescription = null,
+                                            tint = if (hasPendingUpdate) ZArchiverGreen else TextPrimary
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        if (hasPendingUpdate) {
+                                            Text(
+                                                text = "NEW",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    color = ZArchiverGreen,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        viewModel.setShowSettings(true)
+                                    },
+                                    modifier = Modifier.testTag("menu_settings")
                                 )
                             }
                         }
@@ -1421,6 +1470,32 @@ fun ZRustScreen(
         )
     }
 
+    if (uiState.showSettingsSheet) {
+        SettingsSheet(
+            preferences = preferences,
+            diagnostics = viewModel.getDiagnostics(),
+            updateStatus = uiState.appUpdateStatus,
+            hasInstallUnknownApps = uiState.hasInstallUnknownAppsAccess,
+            onDismiss = { viewModel.setShowSettings(false) },
+            onCheckUpdates = { viewModel.checkForAppUpdate(manual = true) },
+            onDownloadUpdate = { viewModel.downloadAvailableUpdate() },
+            onCancelDownload = { viewModel.cancelUpdateDownload() },
+            onInstallDownloadedUpdate = { viewModel.installDownloadedUpdate() },
+            onToggleAutoCheckUpdates = { viewModel.toggleAutoCheckUpdates() },
+            onToggleIncludePreReleases = { viewModel.toggleIncludePreReleases() },
+            onUpdateRepoChanged = { repo -> viewModel.setUpdateRepo(repo) },
+            onToggleFuseBypass = { viewModel.toggleFuseBypass() },
+            onDefaultArchiveSettingsChanged = { fmt, lvl ->
+                viewModel.setDefaultArchiveSettings(fmt, lvl)
+            },
+            onOpenDiagnostics = {
+                viewModel.setShowSettings(false)
+                viewModel.setShowDiagnostics(true)
+            },
+            onGrantInstallPermission = { openInstallUnknownApps() }
+        )
+    }
+
     if (uiState.showCreateFolderDialog) {
         CreateFolderDialog(
             onDismiss = { viewModel.setShowCreateFolder(false) },
@@ -1450,6 +1525,8 @@ fun ZRustScreen(
         CreateArchiveDialog(
             defaultBaseName = defaultName,
             sourceCount = sources.size,
+            initialFormat = preferences.defaultFormat,
+            initialCompression = preferences.defaultCompression,
             onDismiss = { viewModel.setShowCreateArchive(false) },
             onCompress = { name, format, level ->
                 if (sources.isEmpty()) {

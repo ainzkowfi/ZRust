@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build libzrust_engine.so for arm64-v8a and armeabi-v7a using cargo-ndk
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# cargo-ndk resolves Cargo.toml and .cargo/config.toml relative to the working directory.
+cd "$SCRIPT_DIR/rust-engine"
 cargo ndk \
   -t arm64-v8a \
   -t armeabi-v7a \
-  -o app/src/main/jniLibs \
-  build --release --manifest-path rust-engine/Cargo.toml
+  -o ../app/src/main/jniLibs \
+  build --release

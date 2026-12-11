@@ -862,12 +862,14 @@ fun RenameDialog(
 fun CreateArchiveDialog(
     defaultBaseName: String,
     sourceCount: Int,
+    initialFormat: CreateArchiveFormat = CreateArchiveFormat.ZIP,
+    initialCompression: CompressionLevel = CompressionLevel.NORMAL,
     onDismiss: () -> Unit,
     onCompress: (String, CreateArchiveFormat, CompressionLevel) -> Unit
 ) {
     var archiveName by remember(defaultBaseName) { mutableStateOf(defaultBaseName) }
-    var selectedFormat by remember { mutableStateOf(CreateArchiveFormat.ZIP) }
-    var selectedLevel by remember { mutableStateOf(CompressionLevel.NORMAL) }
+    var selectedFormat by remember(initialFormat) { mutableStateOf(initialFormat) }
+    var selectedLevel by remember(initialCompression) { mutableStateOf(initialCompression) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

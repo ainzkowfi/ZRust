@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.engine.CoreArchiveEngine
@@ -11,6 +12,7 @@ import com.example.model.CompressionLevel
 import com.example.model.CreateArchiveFormat
 import com.example.model.FtpProfile
 import com.example.model.SortField
+import com.example.update.AppUpdateManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -27,7 +29,11 @@ data class ZRustPreferences(
     val defaultCompression: CompressionLevel = CompressionLevel.NORMAL,
     val pinnedFolders: List<String> = emptyList(),
     val ftpProfiles: List<FtpProfile> = emptyList(),
-    val firstLaunchPermissionsPrompted: Boolean = false
+    val firstLaunchPermissionsPrompted: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
+    val includePreReleases: Boolean = false,
+    val updateRepo: String = AppUpdateManager.DEFAULT_UPDATE_REPO,
+    val lastUpdateCheckMs: Long = 0L
 )
 
 class SettingsRepository(private val context: Context) {
@@ -42,6 +48,10 @@ class SettingsRepository(private val context: Context) {
         val PINNED_FOLDERS = stringPreferencesKey("pinned_folders")
         val FTP_PROFILES = stringPreferencesKey("ftp_profiles")
         val FIRST_LAUNCH_PERMS_PROMPTED = booleanPreferencesKey("first_launch_perms_prompted")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val INCLUDE_PRE_RELEASES = booleanPreferencesKey("include_pre_releases")
+        val UPDATE_REPO = stringPreferencesKey("update_repo")
+        val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
     }
 
     val preferencesFlow: Flow<ZRustPreferences> = context.zrustDataStore.data.map { prefs ->
@@ -67,7 +77,12 @@ class SettingsRepository(private val context: Context) {
             } ?: CompressionLevel.NORMAL,
             pinnedFolders = pinned,
             ftpProfiles = ftpProfiles,
-            firstLaunchPermissionsPrompted = prefs[Keys.FIRST_LAUNCH_PERMS_PROMPTED] ?: false
+            firstLaunchPermissionsPrompted = prefs[Keys.FIRST_LAUNCH_PERMS_PROMPTED] ?: false,
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            includePreReleases = prefs[Keys.INCLUDE_PRE_RELEASES] ?: false,
+            updateRepo = prefs[Keys.UPDATE_REPO]?.takeIf { it.isNotBlank() }
+                ?: AppUpdateManager.DEFAULT_UPDATE_REPO,
+            lastUpdateCheckMs = prefs[Keys.LAST_UPDATE_CHECK_MS] ?: 0L
         )
     }
 
@@ -88,6 +103,29 @@ class SettingsRepository(private val context: Context) {
             it[Keys.SORT_FIELD] = field.name
             it[Keys.SORT_ASC] = ascending
         }
+    }
+
+    suspend fun setDefaultArchiveSettings(format: CreateArchiveFormat, compression: CompressionLevel) {
+        context.zrustDataStore.edit {
+            it[Keys.DEFAULT_FORMAT] = format.name
+            it[Keys.DEFAULT_COMPRESSION] = compression.name
+        }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.zrustDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun setIncludePreReleases(enabled: Boolean) {
+        context.zrustDataStore.edit { it[Keys.INCLUDE_PRE_RELEASES] = enabled }
+    }
+
+    suspend fun setUpdateRepo(repo: String) {
+        context.zrustDataStore.edit { it[Keys.UPDATE_REPO] = repo }
+    }
+
+    suspend fun setLastUpdateCheckMs(timestampMs: Long) {
+        context.zrustDataStore.edit { it[Keys.LAST_UPDATE_CHECK_MS] = timestampMs }
     }
 
     suspend fun pinFolder(path: String) {

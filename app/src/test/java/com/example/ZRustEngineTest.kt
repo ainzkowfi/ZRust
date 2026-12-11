@@ -554,4 +554,45 @@ class ZRustEngineTest {
         assertTrue(longOut.length <= 22)
         assertTrue(longOut.endsWith("/MikroTik"))
     }
+
+    @Test
+    fun `app update manager compares semantic versions and selects release apk assets`() {
+        assertEquals("kioshiDesu/ZRust", com.example.update.AppUpdateManager.normalizeRepoSlug("https://github.com/kioshiDesu/ZRust.git"))
+        assertEquals("kioshiDesu/ZRust", com.example.update.AppUpdateManager.normalizeRepoSlug(" kioshiDesu/ZRust/ "))
+        assertNull(com.example.update.AppUpdateManager.normalizeRepoSlug("not-a-valid-repo"))
+
+        assertEquals(0, com.example.update.AppUpdateManager.compareVersions("1", "v1.0.0"))
+        assertTrue(com.example.update.AppUpdateManager.isRemoteNewer("1", "v1.0.1"))
+        assertTrue(com.example.update.AppUpdateManager.isRemoteNewer("1.2.0", "v1.10.0"))
+        assertTrue(com.example.update.AppUpdateManager.isRemoteNewer("1.0.0-alpha", "v1.0.0"))
+        assertFalse(com.example.update.AppUpdateManager.isRemoteNewer("1.0.0", "v1.0.0-debug"))
+        assertFalse(com.example.update.AppUpdateManager.isRemoteNewer("2.0", "v1.9.9"))
+
+        val shaHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assertEquals(shaHex, com.example.update.AppUpdateManager.extractSha256FromDigest("sha256:$shaHex"))
+        assertNull(com.example.update.AppUpdateManager.extractSha256FromDigest("sha256:short"))
+
+        val selected = com.example.update.AppUpdateManager.selectBestApkAsset(
+            assets = listOf(
+                com.example.update.AppUpdateManager.RawApkAsset(
+                    name = "app-debug.apk",
+                    downloadUrl = "https://github.com/kioshiDesu/ZRust/releases/download/v1.2.0/app-debug.apk",
+                    sizeBytes = 1_000_000L,
+                    sha256 = null
+                ),
+                com.example.update.AppUpdateManager.RawApkAsset(
+                    name = "app-release.apk",
+                    downloadUrl = "https://github.com/kioshiDesu/ZRust/releases/download/v1.2.0/app-release.apk",
+                    sizeBytes = 9_500_000L,
+                    sha256 = shaHex
+                )
+            ),
+            includePreReleases = false,
+            supportedAbis = listOf("arm64-v8a")
+        )
+        assertNotNull(selected)
+        assertEquals("app-release.apk", selected!!.name)
+        assertEquals(9_500_000L, selected.sizeBytes)
+        assertEquals(shaHex, selected.sha256)
+    }
 }

@@ -11,6 +11,7 @@ import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.SettingsRepository
 import com.example.data.ZRustPreferences
 import com.example.engine.BinaryIndexCodec
@@ -38,6 +39,9 @@ import com.example.model.StorageEntry
 import com.example.nativebridge.NativeEngine
 import com.example.shizuku.ShizukuManager
 import com.example.ui.TextViewerState
+import com.example.update.AppReleaseInfo
+import com.example.update.AppUpdateManager
+import com.example.update.AppUpdateStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -45,6 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -55,6 +60,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ClipboardState(
     val paths: List<String>,
@@ -118,6 +124,7 @@ data class ZRustUiState(
     val showShortcutsDrawer: Boolean = false,
     val showDeleteConfirmDialog: Boolean = false,
     val showDiagnosticsSheet: Boolean = false,
+    val showSettingsSheet: Boolean = false,
     val showFtpProfileDialog: Boolean = false,
     val editingFtpProfile: FtpProfile? = null,
     val needsUnknownSourcesPermission: Boolean = false,
@@ -127,6 +134,7 @@ data class ZRustUiState(
     val hasLegacyStorageAccess: Boolean = true,
     val hasInstallUnknownAppsAccess: Boolean = false,
     val showFirstUsePermissionsDialog: Boolean = false,
+    val appUpdateStatus: AppUpdateStatus = AppUpdateStatus.Idle,
     val errorOrStatusMessage: String? = null
 ) {
     val activePanel: PanelState
@@ -162,6 +170,9 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
     private var activeOpJob: Job? = null
     private val highlightJobs = arrayOfNulls<Job>(2)
     private var analyzerJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private val updateDownloadCancelled = AtomicBoolean(false)
     private var activeRemoteTextTarget: Triple<Int, FtpProfile, String>? = null
     private val pendingScrollKeyToRestore = arrayOfNulls<String>(2)
     private val pendingScrollResetOnEmptyKey = booleanArrayOf(false, false)
@@ -173,6 +184,7 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         refreshPermissionsAndLoadInitial()
         observeInstallEvents()
         evaluateFirstUsePermissionsPrompt()
+        scheduleStartupUpdateCheck()
     }
 
     override fun onCleared() {
@@ -1976,6 +1988,7 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
     fun setShowShortcuts(show: Boolean) = _uiState.update { it.copy(showShortcutsDrawer = show) }
     fun setShowDeleteConfirm(show: Boolean) = _uiState.update { it.copy(showDeleteConfirmDialog = show) }
     fun setShowDiagnostics(show: Boolean) = _uiState.update { it.copy(showDiagnosticsSheet = show) }
+    fun setShowSettings(show: Boolean) = _uiState.update { it.copy(showSettingsSheet = show) }
     fun setPendingRename(node: FileNode?) = _uiState.update { it.copy(pendingRenameTarget = node) }
     fun setPendingExtractPicker(node: FileNode?) {
         val activePath = _uiState.value.activePanel.currentPath
@@ -2457,6 +2470,237 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
             if (ascending) cmp else -cmp
         }
         return nodes.sortedWith(comparator)
+    }
+
+    private fun scheduleStartupUpdateCheck() {
+        viewModelScope.launch {
+            delay(1800)
+            val prefs = runCatching { settingsRepo.preferencesFlow.first() }.getOrNull() ?: return@launch
+            if (prefs.autoCheckUpdates) {
+                checkForAppUpdate(manual = false)
+            }
+        }
+    }
+
+    fun checkForAppUpdate(manual: Boolean = true) {
+        if (_uiState.value.appUpdateStatus is AppUpdateStatus.Downloading) return
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            if (manual) {
+                _uiState.update { it.copy(appUpdateStatus = AppUpdateStatus.Checking) }
+            }
+            val prefs = runCatching { settingsRepo.preferencesFlow.first() }.getOrDefault(preferences.value)
+            val result = withContext(Dispatchers.IO) {
+                AppUpdateManager.checkLatestRelease(
+                    repoSlug = prefs.updateRepo,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    includePreReleases = prefs.includePreReleases
+                )
+            }
+            val nowMs = System.currentTimeMillis()
+            result.onSuccess { (release, updateAvailable) ->
+                settingsRepo.setLastUpdateCheckMs(nowMs)
+                if (updateAvailable) {
+                    val alreadyDownloaded = withContext(Dispatchers.IO) {
+                        AppUpdateManager.findAlreadyDownloadedApk(appContext, release)
+                    }
+                    val nextStatus = if (alreadyDownloaded != null) {
+                        AppUpdateStatus.Downloaded(release, alreadyDownloaded.first, alreadyDownloaded.second)
+                    } else {
+                        AppUpdateStatus.UpdateAvailable(
+                            currentVersion = BuildConfig.VERSION_NAME,
+                            release = release,
+                            checkedAtMs = nowMs
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            appUpdateStatus = nextStatus,
+                            errorOrStatusMessage = if (!manual) "Update available: ${release.tagName}" else it.errorOrStatusMessage
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            appUpdateStatus = AppUpdateStatus.UpToDate(
+                                currentVersion = BuildConfig.VERSION_NAME,
+                                latestVersion = release.tagName,
+                                checkedAtMs = nowMs,
+                                releaseNotes = release.body,
+                                htmlUrl = release.htmlUrl
+                            )
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (manual) {
+                    _uiState.update {
+                        it.copy(
+                            appUpdateStatus = AppUpdateStatus.Error(
+                                message = err.message ?: "Unable to check for updates"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAvailableUpdate() {
+        val current = _uiState.value.appUpdateStatus
+        val release: AppReleaseInfo = when (current) {
+            is AppUpdateStatus.UpdateAvailable -> current.release
+            is AppUpdateStatus.Error -> current.previousRelease ?: return
+            is AppUpdateStatus.Downloaded -> {
+                installDownloadedUpdate()
+                return
+            }
+            else -> return
+        }
+
+        updateDownloadJob?.cancel()
+        updateDownloadCancelled.set(false)
+        _uiState.update {
+            it.copy(
+                appUpdateStatus = AppUpdateStatus.Downloading(
+                    release = release,
+                    bytesDownloaded = 0L,
+                    totalBytes = release.apkSizeBytes,
+                    speedMBps = 0.0
+                )
+            )
+        }
+
+        updateDownloadJob = viewModelScope.launch {
+            val dlResult = withContext(Dispatchers.IO) {
+                AppUpdateManager.downloadApk(
+                    context = appContext,
+                    release = release,
+                    isCancelled = { updateDownloadCancelled.get() },
+                    onProgress = { bytes, total, speed ->
+                        _uiState.update {
+                            it.copy(
+                                appUpdateStatus = AppUpdateStatus.Downloading(
+                                    release = release,
+                                    bytesDownloaded = bytes,
+                                    totalBytes = total,
+                                    speedMBps = speed
+                                )
+                            )
+                        }
+                    }
+                )
+            }
+
+            dlResult.onSuccess { (apkFile, shaHex) ->
+                _uiState.update {
+                    it.copy(
+                        appUpdateStatus = AppUpdateStatus.Downloaded(
+                            release = release,
+                            apkFile = apkFile,
+                            verifiedSha256 = shaHex
+                        )
+                    )
+                }
+                installDownloadedUpdate()
+            }.onFailure { err ->
+                if (updateDownloadCancelled.get()) {
+                    _uiState.update {
+                        it.copy(
+                            appUpdateStatus = AppUpdateStatus.UpdateAvailable(
+                                currentVersion = BuildConfig.VERSION_NAME,
+                                release = release,
+                                checkedAtMs = System.currentTimeMillis()
+                            ),
+                            errorOrStatusMessage = "Update download cancelled"
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            appUpdateStatus = AppUpdateStatus.Error(
+                                message = err.message ?: "Failed to download update APK",
+                                previousRelease = release
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadCancelled.set(true)
+        updateDownloadJob?.cancel()
+    }
+
+    fun installDownloadedUpdate() {
+        val status = _uiState.value.appUpdateStatus
+        if (status !is AppUpdateStatus.Downloaded) return
+        if (!status.apkFile.exists()) {
+            _uiState.update {
+                it.copy(
+                    appUpdateStatus = AppUpdateStatus.UpdateAvailable(
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        release = status.release,
+                        checkedAtMs = System.currentTimeMillis()
+                    ),
+                    errorOrStatusMessage = "Downloaded update file missing; tap Download APK again"
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                PackageInstallerHelper.installPackage(
+                    context = appContext,
+                    packagePath = status.apkFile.absolutePath,
+                    shizukuService = shizukuManager.getService(),
+                    fuseBypass = false
+                )
+            }
+            when (outcome) {
+                is PackageInstallOutcome.Started -> showMessage(outcome.message)
+                PackageInstallOutcome.NeedsInstallPermission ->
+                    _uiState.update { it.copy(needsUnknownSourcesPermission = true) }
+                is PackageInstallOutcome.Failed -> showMessage(outcome.reason)
+            }
+        }
+    }
+
+    fun toggleAutoCheckUpdates() {
+        viewModelScope.launch {
+            settingsRepo.setAutoCheckUpdates(!preferences.value.autoCheckUpdates)
+        }
+    }
+
+    fun toggleIncludePreReleases() {
+        viewModelScope.launch {
+            val next = !preferences.value.includePreReleases
+            settingsRepo.setIncludePreReleases(next)
+            if (_uiState.value.showSettingsSheet) {
+                delay(100)
+                checkForAppUpdate(manual = true)
+            }
+        }
+    }
+
+    fun setUpdateRepo(repo: String) {
+        val normalized = AppUpdateManager.normalizeRepoSlug(repo) ?: return
+        viewModelScope.launch {
+            settingsRepo.setUpdateRepo(normalized)
+            if (_uiState.value.showSettingsSheet) {
+                delay(100)
+                checkForAppUpdate(manual = true)
+            }
+        }
+    }
+
+    fun setDefaultArchiveSettings(format: CreateArchiveFormat, compression: CompressionLevel) {
+        viewModelScope.launch {
+            settingsRepo.setDefaultArchiveSettings(format, compression)
+        }
     }
 
     private fun stripArchiveExtensions(name: String): String {
