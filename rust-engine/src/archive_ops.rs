@@ -4,13 +4,12 @@ use bzip2::read::BzDecoder;
 use bzip2::write::BzEncoder;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use lzma_rust2::{XzOptions, XzReader, XzWriter};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use xz2::read::XzDecoder;
-use xz2::write::XzEncoder;
 
 fn sanitize_rel_path(dest_root: &Path, entry_name: &str) -> Option<PathBuf> {
     let mut out = dest_root.to_path_buf();
@@ -31,9 +30,9 @@ fn open_tar_decoder<'a>(data: &'a [u8], lower: &str) -> Box<dyn Read + 'a> {
     } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
         Box::new(BzDecoder::new(cursor))
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        Box::new(XzDecoder::new(cursor))
+        Box::new(XzReader::new(cursor))
     } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
-        match zstd::stream::read::Decoder::new(cursor) {
+        match ruzstd::decoding::StreamingDecoder::new(cursor) {
             Ok(dec) => Box::new(dec),
             Err(_) => Box::new(Cursor::new(&[][..])),
         }
@@ -98,22 +97,22 @@ pub fn list_archive_to_bin(archive_path: &str, sub_path: &str, out_path: &str) -
             }
         }
     } else if lower.ends_with(".rar") {
-        for header in unrar::Archive::new(archive_path)
-            .open_for_listing()
-            .map_err(to_io_err)?
-        {
-            let h = header.map_err(to_io_err)?;
-            let name_clean = h.filename.to_string_lossy();
-            if let Some(child_name) = immediate_child(name_clean.trim_matches('/'), prefix) {
+        let rar_file = File::open(archive_path)?;
+        let archive = unrar_rs::RarArchive::open(rar_file).map_err(to_io_err)?;
+        for member in &archive.metadata().members {
+            let name_clean = member.name.replace('\\', "/");
+            let trimmed = name_clean.trim_matches('/');
+            if let Some(child_name) = immediate_child(trimmed, prefix) {
+                let size = member.unpacked_size.unwrap_or(0);
                 entries.push(IndexEntry {
                     name: child_name.to_string(),
-                    path: name_clean.into_owned(),
-                    is_dir: h.is_directory(),
+                    path: trimmed.to_string(),
+                    is_dir: member.is_directory || (trimmed != child_name && !prefix.is_empty()),
                     is_archive: false,
-                    size_bytes: h.unpacked_size,
-                    compressed_bytes: h.unpacked_size,
+                    size_bytes: size,
+                    compressed_bytes: size,
                     modified_ms: 0,
-                    permissions_mask: 0o644,
+                    permissions_mask: if member.is_directory { 0o755 } else { 0o644 },
                     child_count: 0,
                 });
             }
@@ -122,6 +121,7 @@ pub fn list_archive_to_bin(archive_path: &str, sub_path: &str, out_path: &str) -
         || lower.ends_with(".tgz")
         || lower.ends_with(".tbz2")
         || lower.ends_with(".txz")
+        || lower.ends_with(".tzst")
     {
         let dec = open_tar_decoder(&mmap[..], &lower);
         let mut archive = tar::Archive::new(dec);
@@ -229,33 +229,50 @@ pub fn extract_archive(archive_path: &str, dest_dir: &str) -> io::Result<()> {
         res
     } else if lower.ends_with(".rar") {
         let meta = fs::metadata(archive_path)?;
-        GLOBAL_PROGRESS.reset(meta.len(), 1);
-        let mut archive = unrar::Archive::new(archive_path)
-            .open_for_processing()
-            .map_err(to_io_err)?;
-        while let Some(header) = archive.read_header().map_err(to_io_err)? {
+        let rar_file = File::open(archive_path)?;
+        let mut archive = unrar_rs::RarArchive::open(rar_file).map_err(to_io_err)?;
+        let members: Vec<(usize, String, bool, u64)> = archive
+            .metadata()
+            .members
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                (
+                    idx,
+                    m.name.replace('\\', "/"),
+                    m.is_directory,
+                    m.unpacked_size.unwrap_or(0),
+                )
+            })
+            .collect();
+        let total_bytes: u64 = members.iter().map(|(_, _, _, sz)| *sz).sum();
+        let total_files: u64 = members.iter().filter(|(_, _, is_dir, _)| !*is_dir).count() as u64;
+        GLOBAL_PROGRESS.reset(total_bytes.max(meta.len()), total_files.max(1));
+        let options = unrar_rs::ExtractOptions {
+            verify: true,
+            password: None,
+            restore_owners: false,
+        };
+        for (idx, rel_name, is_dir, size) in members {
             if GLOBAL_PROGRESS.is_cancelled() {
                 GLOBAL_PROGRESS.finish(false);
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
             }
-            let filename = header.entry().filename.to_string_lossy().into_owned();
-            let Some(target) = sanitize_rel_path(dest_root, &filename) else {
-                archive = header.skip().map_err(to_io_err)?;
+            let Some(target) = sanitize_rel_path(dest_root, &rel_name) else {
                 continue;
             };
-            archive = if header.entry().is_file() {
+            if is_dir {
+                fs::create_dir_all(&target)?;
+            } else {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let size = header.entry().unpacked_size;
-                let next = header.extract_to(&target).map_err(to_io_err)?;
+                archive
+                    .extract_member_to_file(idx, &options, None, &target)
+                    .map_err(to_io_err)?;
                 GLOBAL_PROGRESS.add_bytes(size);
                 GLOBAL_PROGRESS.inc_file();
-                next
-            } else {
-                fs::create_dir_all(&target)?;
-                header.skip().map_err(to_io_err)?
-            };
+            }
         }
         GLOBAL_PROGRESS.finish(true);
         Ok(())
@@ -263,6 +280,7 @@ pub fn extract_archive(archive_path: &str, dest_dir: &str) -> io::Result<()> {
         || lower.ends_with(".tgz")
         || lower.ends_with(".tbz2")
         || lower.ends_with(".txz")
+        || lower.ends_with(".tzst")
     {
         let file = File::open(archive_path)?;
         let mmap = unsafe { Mmap::map(&file)? };
@@ -321,11 +339,11 @@ pub fn extract_archive(archive_path: &str, dest_dir: &str) -> io::Result<()> {
             let n = io::copy(&mut dec, &mut out)?;
             GLOBAL_PROGRESS.add_bytes(n);
         } else if lower.ends_with(".xz") {
-            let mut dec = XzDecoder::new(cursor);
+            let mut dec = XzReader::new(cursor);
             let n = io::copy(&mut dec, &mut out)?;
             GLOBAL_PROGRESS.add_bytes(n);
         } else if lower.ends_with(".zst") {
-            let mut dec = zstd::stream::read::Decoder::new(cursor)?;
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(cursor).map_err(to_io_err)?;
             let n = io::copy(&mut dec, &mut out)?;
             GLOBAL_PROGRESS.add_bytes(n);
         } else {
@@ -380,7 +398,7 @@ pub fn create_archive(
         let writer: Box<dyn Write> = match fmt.as_str() {
             "tar.gz" | "tgz" => Box::new(GzEncoder::new(out_file, flate2::Compression::new(lvl))),
             "tar.bz2" => Box::new(BzEncoder::new(out_file, bzip2::Compression::new(lvl.max(1)))),
-            "tar.xz" => Box::new(XzEncoder::new(out_file, lvl)),
+            "tar.xz" => Box::new(XzWriter::new(out_file, XzOptions::with_preset(lvl)).auto_finish()),
             _ => Box::new(out_file),
         };
         let mut builder = tar::Builder::new(writer);
@@ -394,7 +412,8 @@ pub fn create_archive(
             GLOBAL_PROGRESS.add_bytes(meta.len());
             GLOBAL_PROGRESS.inc_file();
         }
-        let inner = builder.into_inner()?;
+        let mut inner = builder.into_inner()?;
+        inner.flush()?;
         drop(inner);
     } else {
         let out_file = File::create(output_path)?;
@@ -404,10 +423,12 @@ pub fn create_archive(
         } else {
             zip::CompressionMethod::Deflated
         };
-        let options = zip::write::SimpleFileOptions::default()
+        let mut options = zip::write::SimpleFileOptions::default()
             .compression_method(method)
-            .compression_level(Some(level.clamp(0, 9) as i64))
             .large_file(total_bytes > 3_500_000_000);
+        if level > 0 {
+            options = options.compression_level(Some(level.clamp(1, 9) as i64));
+        }
 
         let mut buf = vec![0u8; 256 * 1024];
         for (abs_path, rel_name) in &files_to_pack {
@@ -458,6 +479,7 @@ pub fn test_archive(archive_path: &str) -> io::Result<bool> {
         || lower.ends_with(".tgz")
         || lower.ends_with(".tbz2")
         || lower.ends_with(".txz")
+        || lower.ends_with(".tzst")
     {
         GLOBAL_PROGRESS.reset(mmap.len() as u64, 1);
         let dec = open_tar_decoder(&mmap[..], &lower);

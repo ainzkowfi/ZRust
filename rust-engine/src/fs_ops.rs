@@ -1,9 +1,8 @@
 use crate::index_bin::{write_binary_index, IndexEntry};
 use crate::progress::GLOBAL_PROGRESS;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -62,48 +61,28 @@ pub fn list_directory_to_bin(dir_path: &str, out_path: &str, show_hidden: bool) 
     write_binary_index(out_path, &entries)
 }
 
-/// Kernel-space file copy using Linux copy_file_range(2), avoiding user-space RAM buffer copies.
+/// Portable high-throughput chunked file copy compatible with all Android NDK API levels,
+/// updating lock-free atomic progress and honoring mid-transfer cancellation.
 pub fn kernel_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
-    let src_file = File::open(src)?;
-    let total_len = src_file.metadata()?.len();
-    let dst_file = File::create(dst)?;
-
-    let in_fd = src_file.as_raw_fd();
-    let out_fd = dst_file.as_raw_fd();
+    let mut src_file = File::open(src)?;
+    let mut dst_file = File::create(dst)?;
 
     let mut copied: u64 = 0;
-    const CHUNK: usize = 8 * 1024 * 1024;
-
-    while copied < total_len {
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
         if GLOBAL_PROGRESS.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
         }
-        let to_copy = ((total_len - copied) as usize).min(CHUNK);
-        let n = unsafe {
-            libc::copy_file_range(
-                in_fd,
-                std::ptr::null_mut(),
-                out_fd,
-                std::ptr::null_mut(),
-                to_copy,
-                0,
-            )
-        };
-        if n > 0 {
-            let chunk = n as u64;
-            copied += chunk;
-            GLOBAL_PROGRESS.add_bytes(chunk);
-        } else if n == 0 {
+        let n = src_file.read(&mut buf)?;
+        if n == 0 {
             break;
-        } else {
-            // Fallback to std::io::copy on cross-filesystem EXDEV/ENOSYS
-            drop(dst_file);
-            drop(src_file);
-            let fallback_bytes = fs::copy(src, dst)?;
-            GLOBAL_PROGRESS.add_bytes(fallback_bytes.saturating_sub(copied));
-            return Ok(fallback_bytes);
         }
+        dst_file.write_all(&buf[..n])?;
+        let chunk = n as u64;
+        copied += chunk;
+        GLOBAL_PROGRESS.add_bytes(chunk);
     }
+    dst_file.flush()?;
     Ok(copied)
 }
 

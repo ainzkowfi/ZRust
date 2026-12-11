@@ -58,18 +58,24 @@ jobs:
           workspaces: "rust-engine -> target"
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Build Rust Native Engine (.so)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
         run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_NDK_HOME="${SDK_ROOT}/ndk/26.3.11579264"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then
+            ANDROID_NDK_HOME=$(find "${SDK_ROOT}/ndk" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -n1 || true)
+            export ANDROID_NDK_HOME
+          fi
+          echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
           if [ -f "./build_android.sh" ]; then
             chmod +x ./build_android.sh
             ./build_android.sh
           else
-            (cd rust-engine && cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release)
+            (cd rust-engine && cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release)
           fi
+          ls -lh app/src/main/jniLibs/arm64-v8a/libzrust_engine.so app/src/main/jniLibs/armeabi-v7a/libzrust_engine.so
 
       - name: Determine build variant
         id: variant
