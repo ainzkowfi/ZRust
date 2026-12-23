@@ -86,6 +86,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningAmber
 import com.example.ui.theme.ZArchiverGreen
+import com.example.update.AppReleaseInfo
 import com.example.update.AppUpdateManager
 import com.example.update.AppUpdateStatus
 import java.util.Locale
@@ -109,7 +110,8 @@ fun SettingsSheet(
     onToggleFloatingUpButton: () -> Unit = {},
     onDefaultArchiveSettingsChanged: (CreateArchiveFormat, CompressionLevel) -> Unit,
     onOpenDiagnostics: () -> Unit,
-    onGrantInstallPermission: () -> Unit
+    onGrantInstallPermission: () -> Unit,
+    onOpenChangelog: (AppReleaseInfo) -> Unit = {}
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -351,23 +353,11 @@ fun SettingsSheet(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Download APK", fontWeight = FontWeight.Bold, maxLines = 1)
                                 }
-                                if (rel.htmlUrl.isNotBlank()) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            runCatching {
-                                                context.startActivity(
-                                                    Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl))
-                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                )
-                                            }
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                            contentDescription = "View release notes online",
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
+                                OutlinedButton(
+                                    onClick = { onOpenChangelog(rel) },
+                                    modifier = Modifier.testTag("settings_whats_new_button")
+                                ) {
+                                    Text("What's new", maxLines = 1)
                                 }
                             }
                         }
@@ -487,8 +477,11 @@ fun SettingsSheet(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Install Update", fontWeight = FontWeight.Bold)
                                 }
-                                OutlinedButton(onClick = onCheckUpdates) {
-                                    Text("Re-check", maxLines = 1)
+                                OutlinedButton(
+                                    onClick = { onOpenChangelog(updateStatus.release) },
+                                    modifier = Modifier.testTag("settings_downloaded_whats_new_button")
+                                ) {
+                                    Text("What's new", maxLines = 1)
                                 }
                             }
                         }

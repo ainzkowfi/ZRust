@@ -8,8 +8,26 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.max
+
+data class ChangelogCommit(
+    val title: String,
+    val shortSha: String,
+    val dateIso: String,
+    val relativeDate: String,
+    val author: String = ""
+)
+
+data class ChangelogBundle(
+    val commits: List<ChangelogCommit>,
+    val compareUrl: String?,
+    val sourceLabel: String
+)
 
 data class AppReleaseInfo(
     val tagName: String,
@@ -202,6 +220,164 @@ object AppUpdateManager {
         val pat = nums.getOrElse(2) { 0 }
         val code = maj * 10000 + min * 100 + pat
         return code.takeIf { it > 0 }
+    }
+
+    /**
+     * Fetches commit changelog entries for an update using GitHub's compare endpoint
+     * (`/compare/<current_tag>...<latest_tag>`) when tags exist, falling back to
+     * `/commits?per_page=10` if either tag is missing.
+     */
+    fun fetchChangelog(
+        repoSlug: String,
+        currentVersionName: String,
+        latestTag: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Result<ChangelogBundle> {
+        return runCatching {
+            val cleanRepo = normalizeRepoSlug(repoSlug)
+                ?: throw IllegalArgumentException("Invalid GitHub repository format. Use owner/repo.")
+
+            val baseCandidates = buildList {
+                val trimmed = currentVersionName.trim()
+                if (trimmed.isNotEmpty()) {
+                    if (trimmed.startsWith("v", ignoreCase = true)) {
+                        add(trimmed)
+                        add(stripVersionPrefix(trimmed))
+                    } else {
+                        add("v$trimmed")
+                        add(trimmed)
+                    }
+                }
+            }.distinct().filter { it.isNotEmpty() && !it.equals(latestTag.trim(), ignoreCase = true) }
+
+            val encodedLatest = URLEncoder.encode(latestTag.trim(), "UTF-8")
+            for (baseTag in baseCandidates) {
+                val encodedBase = URLEncoder.encode(baseTag, "UTF-8")
+                val compareApiUrl = "https://api.github.com/repos/$cleanRepo/compare/$encodedBase...$encodedLatest"
+                val compareRes = httpGetJson(compareApiUrl)
+                if (compareRes.isSuccess) {
+                    val resp = compareRes.getOrThrow()
+                    if (resp.code in 200..299) {
+                        val obj = JSONObject(resp.body)
+                        val arr = obj.optJSONArray("commits") ?: JSONArray()
+                        val commits = parseCommitsJson(arr, nowMs)
+                        if (commits.isNotEmpty()) {
+                            val htmlUrl = obj.optString("html_url")
+                                .takeIf { it.startsWith("https://") }
+                                ?: "https://github.com/$cleanRepo/compare/$encodedBase...$encodedLatest"
+                            return@runCatching ChangelogBundle(
+                                commits = commits,
+                                compareUrl = htmlUrl,
+                                sourceLabel = "Changes since $baseTag"
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Fallback: recent commits on default branch
+            val commitsApiUrl = "https://api.github.com/repos/$cleanRepo/commits?per_page=10"
+            val commitsResp = httpGetJson(commitsApiUrl).getOrThrow()
+            val arr = JSONArray(commitsResp.body)
+            val commits = parseCommitsJson(arr, nowMs)
+            ChangelogBundle(
+                commits = commits,
+                compareUrl = "https://github.com/$cleanRepo/commits",
+                sourceLabel = "Recent commits"
+            )
+        }
+    }
+
+    fun parseCommitsJson(
+        commitsArray: JSONArray,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<ChangelogCommit> {
+        val list = ArrayList<ChangelogCommit>(commitsArray.length())
+        for (i in 0 until commitsArray.length()) {
+            val item = commitsArray.optJSONObject(i) ?: continue
+            val commitObj = item.optJSONObject("commit")
+            val authorObj = commitObj?.optJSONObject("author")
+            val committerObj = commitObj?.optJSONObject("committer")
+            val entry = parseCommitEntry(
+                sha = item.optString("sha"),
+                messageRaw = commitObj?.optString("message").orEmpty(),
+                dateIso = authorObj?.optString("date").orEmpty()
+                    .ifBlank { committerObj?.optString("date").orEmpty() },
+                authorName = authorObj?.optString("name").orEmpty(),
+                nowMs = nowMs
+            )
+            if (entry != null) list.add(entry)
+        }
+        return sortCommitsNewestFirst(list)
+    }
+
+    fun parseCommitEntry(
+        sha: String,
+        messageRaw: String,
+        dateIso: String,
+        authorName: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): ChangelogCommit? {
+        val title = messageRaw.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() }
+            ?.take(140)
+            ?: return null
+        val trimmedDate = dateIso.trim()
+        return ChangelogCommit(
+            title = title,
+            shortSha = sha.trim().take(7),
+            dateIso = trimmedDate,
+            relativeDate = formatRelativeDate(trimmedDate, nowMs),
+            author = authorName.trim()
+        )
+    }
+
+    fun sortCommitsNewestFirst(commits: List<ChangelogCommit>): List<ChangelogCommit> {
+        // GitHub compare returns oldest->newest; reverse so newest commit appears first when ordered ascending
+        return if (commits.size > 1 && commits.first().dateIso.isNotEmpty() && commits.last().dateIso.isNotEmpty() &&
+            commits.first().dateIso < commits.last().dateIso
+        ) {
+            commits.reversed().take(15)
+        } else {
+            commits.take(15)
+        }
+    }
+
+    fun formatRelativeDate(
+        isoTimestamp: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        val trimmed = isoTimestamp.trim()
+        if (trimmed.isEmpty()) return ""
+        val parsedMs = parseIsoUtcMillis(trimmed) ?: return trimmed.substringBefore('T')
+        val diffSec = ((nowMs - parsedMs) / 1000L).coerceAtLeast(0L)
+        return when {
+            diffSec < 60L -> "just now"
+            diffSec < 3600L -> "${diffSec / 60L}m ago"
+            diffSec < 86_400L -> "${diffSec / 3600L}h ago"
+            diffSec < 604_800L -> "${diffSec / 86_400L}d ago"
+            diffSec < 2_592_000L -> "${diffSec / 604_800L}w ago"
+            diffSec < 31_536_000L -> "${diffSec / 2_592_000L}mo ago"
+            else -> "${diffSec / 31_536_000L}y ago"
+        }
+    }
+
+    private fun parseIsoUtcMillis(iso: String): Long? {
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ssXXX"
+        )
+        for (pattern in patterns) {
+            val res = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.parse(iso)?.time
+            }.getOrNull()
+            if (res != null) return res
+        }
+        return null
     }
 
     private data class HttpResponse(val code: Int, val body: String, val etag: String?)

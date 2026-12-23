@@ -46,6 +46,7 @@ import com.example.ui.TextViewerState
 import com.example.update.AppReleaseInfo
 import com.example.update.AppUpdateManager
 import com.example.update.AppUpdateStatus
+import com.example.update.ChangelogCommit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -144,7 +145,13 @@ data class ZRustUiState(
     val appUpdateStatus: AppUpdateStatus = AppUpdateStatus.Idle,
     val isProgressMinimized: Boolean = false,
     val pendingConflictPrompt: FileConflictPrompt? = null,
-    val pendingUpdateDialogRelease: AppReleaseInfo? = null,
+    val floatingUpdateRelease: AppReleaseInfo? = null,
+    val changelogSheetRelease: AppReleaseInfo? = null,
+    val changelogCommits: List<ChangelogCommit> = emptyList(),
+    val changelogCompareUrl: String? = null,
+    val changelogSourceLabel: String = "",
+    val isLoadingChangelog: Boolean = false,
+    val changelogError: String? = null,
     val pendingDisconnectFtpPanel: Pair<Int, FtpProfile>? = null,
     val errorOrStatusMessage: String? = null
 ) {
@@ -183,6 +190,8 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
     private var analyzerJob: Job? = null
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var changelogJob: Job? = null
+    private var cachedChangelogTag: String? = null
     private val updateDownloadCancelled = AtomicBoolean(false)
     private var activeRemoteTextTarget: Triple<Int, FtpProfile, String>? = null
     private var activeTextSourceFile: File? = null
@@ -3358,8 +3367,7 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                             _uiState.update {
                                 it.copy(
                                     appUpdateStatus = nextStatus,
-                                    pendingUpdateDialogRelease = if (!manual) release else it.pendingUpdateDialogRelease,
-                                    errorOrStatusMessage = if (!manual) "Update available: ${release.tagName}" else it.errorOrStatusMessage
+                                    floatingUpdateRelease = release
                                 )
                             }
                         } else {
@@ -3372,7 +3380,7 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                                         releaseNotes = release.body,
                                         htmlUrl = release.htmlUrl
                                     ),
-                                    pendingUpdateDialogRelease = null
+                                    floatingUpdateRelease = null
                                 )
                             }
                         }
@@ -3392,8 +3400,68 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissUpdateDialog() {
-        _uiState.update { it.copy(pendingUpdateDialogRelease = null) }
+    fun dismissFloatingUpdatePill() {
+        _uiState.update { it.copy(floatingUpdateRelease = null) }
+    }
+
+    fun openUpdateChangelog(release: AppReleaseInfo, forceReload: Boolean = false) {
+        val state = _uiState.value
+        val alreadyCachedForTag = !forceReload &&
+            cachedChangelogTag == release.tagName &&
+            state.changelogCommits.isNotEmpty()
+        _uiState.update {
+            it.copy(
+                changelogSheetRelease = release,
+                changelogError = null,
+                isLoadingChangelog = !alreadyCachedForTag,
+                changelogCommits = if (alreadyCachedForTag) it.changelogCommits else emptyList(),
+                changelogCompareUrl = if (alreadyCachedForTag) it.changelogCompareUrl else null,
+                changelogSourceLabel = if (alreadyCachedForTag) it.changelogSourceLabel else ""
+            )
+        }
+        if (alreadyCachedForTag) return
+
+        changelogJob?.cancel()
+        changelogJob = viewModelScope.launch {
+            val prefs = runCatching { settingsRepo.preferencesFlow.first() }.getOrDefault(preferences.value)
+            val res = withContext(Dispatchers.IO) {
+                AppUpdateManager.fetchChangelog(
+                    repoSlug = prefs.updateRepo,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    latestTag = release.tagName
+                )
+            }
+            res.onSuccess { bundle ->
+                cachedChangelogTag = release.tagName
+                _uiState.update {
+                    if (it.changelogSheetRelease?.tagName != release.tagName) it
+                    else it.copy(
+                        isLoadingChangelog = false,
+                        changelogCommits = bundle.commits,
+                        changelogCompareUrl = bundle.compareUrl,
+                        changelogSourceLabel = bundle.sourceLabel,
+                        changelogError = if (bundle.commits.isEmpty()) "No commit history found" else null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    if (it.changelogSheetRelease?.tagName != release.tagName) it
+                    else it.copy(
+                        isLoadingChangelog = false,
+                        changelogError = err.message ?: "Unable to fetch commit history"
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryLoadChangelog() {
+        val release = _uiState.value.changelogSheetRelease ?: return
+        openUpdateChangelog(release, forceReload = true)
+    }
+
+    fun closeUpdateChangelog() {
+        _uiState.update { it.copy(changelogSheetRelease = null) }
     }
 
     fun skipUpdateVersion(tagName: String) {
@@ -3401,7 +3469,8 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
             settingsRepo.setSkippedUpdateTag(tagName)
             _uiState.update {
                 it.copy(
-                    pendingUpdateDialogRelease = null,
+                    floatingUpdateRelease = null,
+                    changelogSheetRelease = null,
                     errorOrStatusMessage = "Skipped version $tagName"
                 )
             }
@@ -3414,16 +3483,20 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun downloadAvailableUpdate() {
+    fun downloadAvailableUpdate(explicitRelease: AppReleaseInfo? = null) {
         val current = _uiState.value.appUpdateStatus
-        val release: AppReleaseInfo = when (current) {
+        val release: AppReleaseInfo = explicitRelease ?: when (current) {
             is AppUpdateStatus.UpdateAvailable -> current.release
             is AppUpdateStatus.Error -> current.previousRelease ?: return
             is AppUpdateStatus.Downloaded -> {
                 installDownloadedUpdate()
                 return
             }
-            else -> return
+            else -> _uiState.value.floatingUpdateRelease ?: _uiState.value.changelogSheetRelease ?: return
+        }
+        if (current is AppUpdateStatus.Downloaded && current.release.tagName == release.tagName) {
+            installDownloadedUpdate()
+            return
         }
 
         updateDownloadJob?.cancel()

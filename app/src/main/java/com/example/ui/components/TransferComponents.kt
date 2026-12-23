@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,19 +10,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.InstallMobile
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -28,19 +37,25 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,6 +82,8 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningAmber
 import com.example.ui.theme.ZArchiverGreen
 import com.example.update.AppReleaseInfo
+import com.example.update.AppUpdateStatus
+import com.example.update.ChangelogCommit
 import java.util.Locale
 
 @Composable
@@ -298,49 +315,391 @@ fun ConflictResolverDialog(
 }
 
 @Composable
-fun UpdateAvailableDialog(
-    currentVersion: String,
+fun FloatingUpdatePill(
     release: AppReleaseInfo,
-    onDownload: () -> Unit,
-    onLater: () -> Unit,
-    onSkipVersion: () -> Unit
+    updateStatus: AppUpdateStatus,
+    onWhatsNew: () -> Unit,
+    onAction: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    AlertDialog(
-        onDismissRequest = onLater,
-        containerColor = SurfaceSheet,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Filled.SystemUpdate,
-                    contentDescription = null,
-                    tint = ZArchiverGreen,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
+    val isDownloading = updateStatus is AppUpdateStatus.Downloading &&
+        updateStatus.release.tagName == release.tagName
+    val isDownloaded = updateStatus is AppUpdateStatus.Downloaded &&
+        updateStatus.release.tagName == release.tagName
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(SurfaceSheet)
+            .border(1.dp, ZArchiverGreen.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+            .testTag("floating_update_pill"),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Filled.SystemUpdate,
+                contentDescription = null,
+                tint = ZArchiverGreen,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onWhatsNew)
+                    .padding(vertical = 2.dp)
+                    .testTag("floating_update_whats_new")
+            ) {
                 Text(
-                    text = "Update Available (${release.tagName})",
-                    color = TextPrimary,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    text = when {
+                        isDownloading -> "Downloading ${release.tagName}"
+                        isDownloaded -> "Ready to install ${release.tagName}"
+                        else -> "Update ${release.tagName} available"
+                    },
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = when {
+                        isDownloading -> {
+                            val dl = updateStatus as AppUpdateStatus.Downloading
+                            String.format(
+                                Locale.US,
+                                "%s • %.1f MB/s",
+                                Formatters.formatBytes(dl.bytesDownloaded),
+                                dl.speedMBps
+                            )
+                        }
+                        isDownloaded -> "Tap Install or What's new"
+                        else -> "What's new • ${
+                            if (release.apkSizeBytes > 0L) Formatters.formatBytes(release.apkSizeBytes) else "APK"
+                        }"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = if (isDownloading) TextSecondary else ZArchiverGreen,
+                        fontSize = 11.sp
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Installed: v$currentVersion • New: ${release.tagName} (${
-                        if (release.apkSizeBytes > 0L) Formatters.formatBytes(release.apkSizeBytes) else "APK"
-                    })",
-                    style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+            if (isDownloading) {
+                IconButton(
+                    onClick = onCancelDownload,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("floating_update_cancel_download")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Cancel update download",
+                        tint = DangerRed
+                    )
+                }
+            } else {
+                TextButton(
+                    onClick = onAction,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("floating_update_action_button")
+                ) {
+                    Text(
+                        text = if (isDownloaded) "Install" else "Update",
+                        color = ZArchiverGreen,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("floating_update_dismiss")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Dismiss update reminder",
+                        tint = TextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+        if (isDownloading) {
+            val dl = updateStatus as AppUpdateStatus.Downloading
+            if (dl.totalBytes > 0L) {
+                LinearProgressIndicator(
+                    progress = { dl.fraction },
+                    color = ZArchiverGreen,
+                    trackColor = CharcoalTopBar,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp, bottom = 2.dp)
+                        .height(3.dp)
                 )
+            } else {
+                LinearProgressIndicator(
+                    color = ZArchiverGreen,
+                    trackColor = CharcoalTopBar,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp, bottom = 2.dp)
+                        .height(3.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun UpdateChangelogSheet(
+    currentVersion: String,
+    release: AppReleaseInfo,
+    updateStatus: AppUpdateStatus,
+    commits: List<ChangelogCommit>,
+    compareUrl: String?,
+    sourceLabel: String,
+    isLoadingCommits: Boolean,
+    commitsError: String?,
+    onRetryCommits: () -> Unit,
+    onDownloadOrInstall: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onLater: () -> Unit,
+    onSkipVersion: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isDownloading = updateStatus is AppUpdateStatus.Downloading &&
+        updateStatus.release.tagName == release.tagName
+    val isDownloaded = updateStatus is AppUpdateStatus.Downloaded &&
+        updateStatus.release.tagName == release.tagName
+    val githubUrl = compareUrl?.takeIf { it.startsWith("https://") }
+        ?: release.htmlUrl.takeIf { it.startsWith("https://") }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceSheet,
+        contentColor = TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SystemUpdate,
+                            contentDescription = null,
+                            tint = ZArchiverGreen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "What's New in ${release.tagName}",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Installed: v$currentVersion • ${
+                            if (release.apkSizeBytes > 0L) Formatters.formatBytes(release.apkSizeBytes) else "APK"
+                        }${if (release.isPreRelease) " • Pre-release" else ""}",
+                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("changelog_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Close changelog",
+                        tint = TextSecondary
+                    )
+                }
+            }
+
+            HorizontalDivider(color = HairlineDivider)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 340.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (isLoadingCommits) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = ZArchiverGreen,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Loading commit history...",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                        )
+                    }
+                }
+
+                if (commits.isNotEmpty()) {
+                    if (sourceLabel.isNotBlank()) {
+                        Text(
+                            text = sourceLabel.uppercase(Locale.US),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = ZArchiverGreen,
+                                fontWeight = FontWeight.Bold
+                            )
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(AmoledBlack)
+                            .border(1.dp, HairlineDivider, RoundedCornerShape(8.dp))
+                            .padding(vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        commits.forEachIndexed { idx, commit ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(top = 6.dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(ZArchiverGreen)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = commit.title,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (commit.shortSha.isNotEmpty()) {
+                                            Text(
+                                                text = commit.shortSha,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    color = TextCodeBlue,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 10.sp
+                                                ),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(SurfaceElevated)
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                        if (commit.relativeDate.isNotEmpty()) {
+                                            Text(
+                                                text = commit.relativeDate,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    color = TextMuted,
+                                                    fontSize = 10.sp
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (idx < commits.lastIndex) {
+                                HorizontalDivider(
+                                    color = HairlineDivider.copy(alpha = 0.5f),
+                                    modifier = Modifier.padding(horizontal = 12.dp)
+                                )
+                            }
+                        }
+                    }
+                } else if (!isLoadingCommits && commitsError != null && release.body.isBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CharcoalTopBar)
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = commitsError,
+                            style = MaterialTheme.typography.bodySmall.copy(color = WarningAmber),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onRetryCommits) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = TextCodeBlue)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Retry", color = TextCodeBlue)
+                        }
+                    }
+                }
+
                 if (release.body.isNotBlank()) {
+                    Text(
+                        text = "RELEASE NOTES",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = TextSecondary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 160.dp)
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(8.dp))
                             .background(AmoledBlack)
-                            .border(1.dp, HairlineDivider, RoundedCornerShape(6.dp))
-                            .verticalScroll(rememberScrollState())
+                            .border(1.dp, HairlineDivider, RoundedCornerShape(8.dp))
                             .padding(10.dp)
                     ) {
                         Text(
@@ -353,38 +712,116 @@ fun UpdateAvailableDialog(
                     }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = onDownload,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ZArchiverGreen,
-                    contentColor = AmoledBlack
-                ),
-                modifier = Modifier.testTag("update_dialog_download")
-            ) {
-                Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Download APK", fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            Row {
-                TextButton(
-                    onClick = onSkipVersion,
-                    modifier = Modifier.testTag("update_dialog_skip")
-                ) {
-                    Text("Skip Version", color = TextMuted)
+
+            if (isDownloading) {
+                val dl = updateStatus as AppUpdateStatus.Downloading
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Downloading ${dl.release.apkName}...",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextPrimary)
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.1f MB/s", dl.speedMBps),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = ZArchiverGreen,
+                                fontWeight = FontWeight.Bold
+                            )
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { dl.fraction },
+                        color = ZArchiverGreen,
+                        trackColor = CharcoalTopBar,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                    )
+                    TextButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Cancel Download", color = DangerRed)
+                    }
                 }
-                TextButton(
-                    onClick = onLater,
-                    modifier = Modifier.testTag("update_dialog_later")
+            } else {
+                Button(
+                    onClick = onDownloadOrInstall,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ZArchiverGreen,
+                        contentColor = AmoledBlack
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("changelog_download_button")
                 ) {
-                    Text("Later", color = TextSecondary)
+                    Icon(
+                        imageVector = if (isDownloaded) Icons.Filled.InstallMobile else Icons.Filled.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isDownloaded) "Install Update" else "Update / Download APK",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = onLater,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("changelog_later_button")
+                    ) {
+                        Text("Later", color = TextSecondary)
+                    }
+                    TextButton(
+                        onClick = onSkipVersion,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("changelog_skip_button")
+                    ) {
+                        Text("Skip this version", color = TextMuted)
+                    }
+                }
+                if (githubUrl != null) {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(githubUrl))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("changelog_github_link")
+                    ) {
+                        Text("View on GitHub", color = TextCodeBlue, fontSize = 11.sp)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = "View on GitHub",
+                            tint = TextCodeBlue,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
                 }
             }
         }
-    )
+    }
 }
 
 @Composable

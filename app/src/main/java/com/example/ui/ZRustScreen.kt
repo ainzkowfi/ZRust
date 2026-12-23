@@ -165,8 +165,9 @@ import com.example.ui.components.OperationProgressDialog
 import com.example.ui.components.PropertiesDialog
 import com.example.ui.components.QuickJumpDrawerSheet
 import com.example.ui.components.RenameDialog
+import com.example.ui.components.FloatingUpdatePill
 import com.example.ui.components.SettingsSheet
-import com.example.ui.components.UpdateAvailableDialog
+import com.example.ui.components.UpdateChangelogSheet
 import com.example.ui.theme.AmberFolder
 import com.example.ui.theme.AmoledBlack
 import com.example.ui.theme.CharcoalTopBar
@@ -893,7 +894,26 @@ fun ZRustScreen(
         bottomBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 val minimizedProgress = uiState.operationProgress
-                if (minimizedProgress != null && uiState.isProgressMinimized) {
+                val showProgressPill = minimizedProgress != null && uiState.isProgressMinimized
+                val updatePillRelease = uiState.floatingUpdateRelease?.takeIf { !uiState.showSettingsSheet }
+                    ?: (uiState.appUpdateStatus as? AppUpdateStatus.Downloading)?.release?.takeIf { !uiState.showSettingsSheet }
+
+                if (updatePillRelease != null) {
+                    FloatingUpdatePill(
+                        release = updatePillRelease,
+                        updateStatus = uiState.appUpdateStatus,
+                        onWhatsNew = { viewModel.openUpdateChangelog(updatePillRelease) },
+                        onAction = { viewModel.downloadAvailableUpdate(updatePillRelease) },
+                        onCancelDownload = { viewModel.cancelUpdateDownload() },
+                        onDismiss = { viewModel.dismissFloatingUpdatePill() },
+                        modifier = if (!showBottomBar && !showProgressPill) {
+                            Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                        } else {
+                            Modifier
+                        }
+                    )
+                }
+                if (showProgressPill && minimizedProgress != null) {
                     CollapsibleProgressPill(
                         progress = minimizedProgress,
                         onExpand = { viewModel.expandOperationProgress() },
@@ -1699,7 +1719,8 @@ fun ZRustScreen(
                 viewModel.setShowSettings(false)
                 viewModel.setShowDiagnostics(true)
             },
-            onGrantInstallPermission = { openInstallUnknownApps() }
+            onGrantInstallPermission = { openInstallUnknownApps() },
+            onOpenChangelog = { release -> viewModel.openUpdateChangelog(release) }
         )
     }
 
@@ -1875,16 +1896,28 @@ fun ZRustScreen(
         )
     }
 
-    uiState.pendingUpdateDialogRelease?.let { release ->
-        UpdateAvailableDialog(
+    uiState.changelogSheetRelease?.let { release ->
+        UpdateChangelogSheet(
             currentVersion = BuildConfig.VERSION_NAME,
             release = release,
-            onDownload = {
-                viewModel.dismissUpdateDialog()
-                viewModel.downloadAvailableUpdate()
+            updateStatus = uiState.appUpdateStatus,
+            commits = uiState.changelogCommits,
+            compareUrl = uiState.changelogCompareUrl,
+            sourceLabel = uiState.changelogSourceLabel,
+            isLoadingCommits = uiState.isLoadingChangelog,
+            commitsError = uiState.changelogError,
+            onRetryCommits = { viewModel.retryLoadChangelog() },
+            onDownloadOrInstall = {
+                viewModel.downloadAvailableUpdate(release)
+                viewModel.closeUpdateChangelog()
             },
-            onLater = { viewModel.dismissUpdateDialog() },
-            onSkipVersion = { viewModel.skipUpdateVersion(release.tagName) }
+            onCancelDownload = { viewModel.cancelUpdateDownload() },
+            onLater = {
+                viewModel.closeUpdateChangelog()
+                viewModel.dismissFloatingUpdatePill()
+            },
+            onSkipVersion = { viewModel.skipUpdateVersion(release.tagName) },
+            onDismiss = { viewModel.closeUpdateChangelog() }
         )
     }
 

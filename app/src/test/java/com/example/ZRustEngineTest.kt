@@ -607,4 +607,40 @@ class ZRustEngineTest {
         )
         assertTrue(ftpsRes.startsWith("ERROR:"))
     }
+
+    @Test
+    fun `app update manager parses commit changelog and relative dates`() {
+        val nowMs = 1_735_000_000_000L // 2024-12-24T00:26:40Z
+        val twoHoursAgoIso = "2024-12-23T22:26:40Z"
+        val twoDaysAgoIso = "2024-12-22T00:26:40Z"
+        assertEquals("2h ago", com.example.update.AppUpdateManager.formatRelativeDate(twoHoursAgoIso, nowMs))
+        assertEquals("2d ago", com.example.update.AppUpdateManager.formatRelativeDate(twoDaysAgoIso, nowMs))
+        assertEquals("just now", com.example.update.AppUpdateManager.formatRelativeDate("2024-12-24T00:26:30Z", nowMs))
+
+        val older = com.example.update.AppUpdateManager.parseCommitEntry(
+            sha = "1111111abcdef",
+            messageRaw = "Older commit title\n\nExtra body ignored",
+            dateIso = twoDaysAgoIso,
+            authorName = "Dev",
+            nowMs = nowMs
+        )
+        val newer = com.example.update.AppUpdateManager.parseCommitEntry(
+            sha = "abcdef1234567890",
+            messageRaw = "feat: add floating update pill\n\nMore details",
+            dateIso = twoHoursAgoIso,
+            authorName = "Dev",
+            nowMs = nowMs
+        )
+        assertNotNull(older)
+        assertNotNull(newer)
+        val parsed = com.example.update.AppUpdateManager.sortCommitsNewestFirst(listOf(older!!, newer!!))
+        assertEquals(2, parsed.size)
+        // Newest commit reversed to index 0
+        assertEquals("feat: add floating update pill", parsed[0].title)
+        assertEquals("abcdef1", parsed[0].shortSha)
+        assertEquals("2h ago", parsed[0].relativeDate)
+        assertEquals("Older commit title", parsed[1].title)
+        assertEquals("1111111", parsed[1].shortSha)
+        assertNull(com.example.update.AppUpdateManager.parseCommitEntry("abc1234", "   \n  ", twoHoursAgoIso))
+    }
 }
