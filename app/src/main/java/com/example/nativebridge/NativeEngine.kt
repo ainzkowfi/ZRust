@@ -139,6 +139,23 @@ object NativeEngine {
         passiveMode: Boolean
     ): Boolean
 
+    external fun nativeFtpConnect(
+        sessionId: String,
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        passiveMode: Boolean
+    ): String
+
+    external fun nativeFtpDisconnect(
+        sessionId: String
+    ): Boolean
+
+    external fun nativeFtpKeepAlive(
+        sessionId: String
+    ): Boolean
+
     external fun nativeGetProgress(): LongArray
 
     external fun nativeCancelOperation()

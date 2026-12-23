@@ -16,20 +16,31 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.Locale
 
 /**
- * Pure-Kotlin high-speed RFC 959 FTP client fallback (RouterOS / MikroTik compatible).
- * Supports PASV/EPSV/PORT, binary TYPE I transfers, zero-Binder-overflow ZRID index output,
- * and updates CoreArchiveEngine atomic counters for live MB/s progress tracking.
+ * Pure-Kotlin RFC 959 FTP client with persistent session pooling (RouterOS / MikroTik compatible).
+ * Sessions are cached by explicit sessionId or composite (host, port, user, pass, passiveMode)
+ * without ever holding the pool lock across socket I/O. Reconnects once transparently on broken
+ * pipe, EOF, or idle server timeout.
  */
 object FtpClientEngine {
 
     private const val CONNECT_TIMEOUT_MS = 12_000
     private const val READ_TIMEOUT_MS = 30_000
     private const val BUFFER_BYTES = 128 * 1024
+    private const val MAX_CACHED_SESSIONS = 4
+    const val FTPS_UNSUPPORTED_ERROR =
+        "FTPS (TLS) requires a TLS-enabled native Rust build (--features ftps)"
 
     private data class FtpReply(val code: Int, val message: String)
+
+    private data class SessionKey(
+        val host: String,
+        val port: Int,
+        val user: String,
+        val pass: String,
+        val passiveMode: Boolean
+    )
 
     private class Session(
         val controlSocket: Socket,
@@ -45,7 +56,8 @@ object FtpClientEngine {
 
         fun readReply(): FtpReply {
             val firstLine = reader.readLine() ?: throw IOException("FTP connection closed by server")
-            val code = firstLine.take(3).toIntOrNull() ?: throw IOException("Malformed FTP reply: $firstLine")
+            val code = firstLine.take(3).toIntOrNull()
+                ?: throw IOException("Malformed FTP reply: $firstLine")
             val sb = StringBuilder(firstLine)
             if (firstLine.length >= 4 && firstLine[3] == '-') {
                 val prefix = "$code "
@@ -64,14 +76,42 @@ object FtpClientEngine {
         }
     }
 
-    private fun connectAndLogin(
-        host: String,
-        port: Int,
-        user: String,
-        pass: String
-    ): Session {
+    private val poolLock = Any()
+    private val sessionPool = LinkedHashMap<SessionKey, Session>(MAX_CACHED_SESSIONS, 0.75f, true)
+    private val sessionIdMap = HashMap<String, SessionKey>()
+
+    private fun makeKey(host: String, port: Int, user: String, pass: String, passiveMode: Boolean): SessionKey =
+        SessionKey(
+            host = host.trim(),
+            port = port.coerceIn(1, 65535),
+            user = user,
+            pass = pass,
+            passiveMode = passiveMode
+        )
+
+    private fun takeSession(key: SessionKey): Session? {
+        synchronized(poolLock) {
+            return sessionPool.remove(key)
+        }
+    }
+
+    private fun storeSession(key: SessionKey, session: Session) {
+        val evicted: Session?
+        synchronized(poolLock) {
+            evicted = if (sessionPool.size >= MAX_CACHED_SESSIONS && !sessionPool.containsKey(key)) {
+                val firstKey = sessionPool.keys.firstOrNull()
+                if (firstKey != null) sessionPool.remove(firstKey) else null
+            } else {
+                null
+            }
+            sessionPool[key] = session
+        }
+        evicted?.close()
+    }
+
+    private fun connectAndLogin(key: SessionKey): Session {
         val socket = Socket()
-        socket.connect(InetSocketAddress(host.trim(), port.coerceIn(1, 65535)), CONNECT_TIMEOUT_MS)
+        socket.connect(InetSocketAddress(key.host, key.port), CONNECT_TIMEOUT_MS)
         socket.soTimeout = READ_TIMEOUT_MS
         val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
         val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
@@ -83,10 +123,10 @@ object FtpClientEngine {
             throw IOException("FTP greeting rejected: ${greeting.message}")
         }
 
-        val loginUser = user.ifBlank { "anonymous" }
+        val loginUser = key.user.ifBlank { "anonymous" }
         val userReply = session.sendCommand("USER $loginUser")
         if (userReply.code in 300..399) {
-            val passReply = session.sendCommand("PASS $pass")
+            val passReply = session.sendCommand("PASS ${key.pass}")
             if (passReply.code !in 200..299) {
                 session.close()
                 throw IOException("Login failed: ${passReply.message}")
@@ -100,6 +140,145 @@ object FtpClientEngine {
         return session
     }
 
+    private fun <T> withPooledSession(
+        key: SessionKey,
+        onReconnecting: (() -> Unit)? = null,
+        op: (Session) -> T
+    ): T {
+        val cached = takeSession(key)
+        val hadCached = cached != null
+        val session = cached ?: connectAndLogin(key)
+        return try {
+            val result = op(session)
+            if (!CoreArchiveEngine.cancelled.get()) {
+                storeSession(key, session)
+            } else {
+                session.close()
+            }
+            result
+        } catch (firstErr: Throwable) {
+            session.close()
+            if (!hadCached || CoreArchiveEngine.cancelled.get()) {
+                throw firstErr
+            }
+            onReconnecting?.invoke()
+            val fresh = connectAndLogin(key)
+            try {
+                val retryResult = op(fresh)
+                if (!CoreArchiveEngine.cancelled.get()) {
+                    storeSession(key, fresh)
+                } else {
+                    fresh.close()
+                }
+                retryResult
+            } catch (retryErr: Throwable) {
+                fresh.close()
+                throw retryErr
+            }
+        }
+    }
+
+    fun connectSession(
+        sessionId: String,
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        passiveMode: Boolean,
+        useFtps: Boolean = false
+    ): String {
+        if (useFtps) return "ERROR:$FTPS_UNSUPPORTED_ERROR"
+        return try {
+            if (sessionId.isNotEmpty()) {
+                disconnectSession(sessionId)
+            }
+            val key = makeKey(host, port, user, pass, passiveMode)
+            val session = connectAndLogin(key)
+            storeSession(key, session)
+            if (sessionId.isNotEmpty()) {
+                synchronized(poolLock) {
+                    sessionIdMap[sessionId] = key
+                }
+            }
+            "OK"
+        } catch (t: Throwable) {
+            "ERROR:${t.message ?: "FTP connect failed"}"
+        }
+    }
+
+    fun disconnectSession(sessionId: String): Boolean {
+        val key = synchronized(poolLock) { sessionIdMap.remove(sessionId) } ?: return false
+        val removed = takeSession(key) ?: return false
+        removed.close()
+        return true
+    }
+
+    fun disconnectAll() {
+        val toClose: List<Session>
+        synchronized(poolLock) {
+            toClose = sessionPool.values.toList()
+            sessionPool.clear()
+            sessionIdMap.clear()
+        }
+        toClose.forEach { runCatching { it.close() } }
+    }
+
+    fun keepAlive(sessionId: String): Boolean {
+        val key = synchronized(poolLock) { sessionIdMap[sessionId] } ?: return false
+        return runCatching {
+            withPooledSession(key) { session ->
+                val reply = session.sendCommand("NOOP")
+                if (reply.code !in 200..299) {
+                    throw IOException("NOOP failed: ${reply.message}")
+                }
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    fun testConnection(
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        initialPath: String,
+        passiveMode: Boolean,
+        useFtps: Boolean = false
+    ): Result<String> {
+        if (useFtps) return Result.failure(UnsupportedOperationException(FTPS_UNSUPPORTED_ERROR))
+        return runCatching {
+            val key = makeKey(host, port, user, pass, passiveMode)
+            val session = connectAndLogin(key)
+            session.use { s ->
+                val target = initialPath.trim().ifEmpty { "/" }
+                val cwd = s.sendCommand("CWD $target")
+                if (cwd.code !in 200..299) {
+                    throw IOException("Path $target unreachable: ${cwd.message}")
+                }
+                "Connected to $host:$port ($target)"
+            }
+        }
+    }
+
+    fun getRemoteFileSize(
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        remotePath: String,
+        passiveMode: Boolean = true
+    ): Long? {
+        return runCatching {
+            val key = makeKey(host, port, user, pass, passiveMode)
+            withPooledSession(key) { session ->
+                val reply = session.sendCommand("SIZE $remotePath")
+                if (reply.code == 213) {
+                    reply.message.removePrefix("213").trim().toLongOrNull()
+                } else null
+            }
+        }.getOrNull()
+    }
+
     private fun openDataChannel(
         session: Session,
         controlHost: String,
@@ -107,7 +286,6 @@ object FtpClientEngine {
         command: String
     ): Pair<Socket, ServerSocket?> {
         if (passiveMode) {
-            // Try PASV first (widest RouterOS & embedded FTP support)
             val pasv = session.sendCommand("PASV")
             val endpoint = if (pasv.code == 227) parsePasvReply(pasv.message, controlHost) else null
             val target = if (endpoint != null) {
@@ -172,34 +350,37 @@ object FtpClientEngine {
         pass: String,
         remotePath: String,
         passiveMode: Boolean,
-        indexOutPath: String
+        indexOutPath: String,
+        onReconnecting: (() -> Unit)? = null
     ): String {
         return try {
             val targetPath = remotePath.trim().ifEmpty { "/" }
-            connectAndLogin(host, port, user, pass).use { session ->
+            val key = makeKey(host, port, user, pass, passiveMode)
+            val lines = withPooledSession(key, onReconnecting) { session ->
                 val cwd = session.sendCommand("CWD $targetPath")
                 if (cwd.code !in 200..299) {
-                    return "ERROR:${cwd.message}"
+                    throw IOException(cwd.message)
                 }
 
                 val (dataSocket, serverSocket) = openDataChannel(session, host.trim(), passiveMode, "LIST")
-                val lines = ArrayList<String>()
+                val resultLines = ArrayList<String>()
                 dataSocket.use { ds ->
                     BufferedReader(InputStreamReader(ds.getInputStream(), Charsets.UTF_8)).use { br ->
                         var line: String? = br.readLine()
                         while (line != null) {
-                            lines.add(line)
+                            resultLines.add(line)
                             line = br.readLine()
                         }
                     }
                 }
                 serverSocket?.close()
                 runCatching { session.readReply() }
-
-                val nodes = lines.mapNotNull { parseListLine(it, targetPath) }
-                BinaryIndexCodec.writeIndex(File(indexOutPath), nodes)
-                indexOutPath
+                resultLines
             }
+
+            val nodes = lines.mapNotNull { parseListLine(it, targetPath) }
+            BinaryIndexCodec.writeIndex(File(indexOutPath), nodes)
+            indexOutPath
         } catch (t: Throwable) {
             "ERROR:${t.message ?: "FTP connection error"}"
         }
@@ -218,8 +399,9 @@ object FtpClientEngine {
         return try {
             val resolvedDest = File(CoreArchiveEngine.resolveFusePath(localDestPath, fuseBypass))
             resolvedDest.parentFile?.mkdirs()
+            val key = makeKey(host, port, user, pass, passiveMode)
 
-            connectAndLogin(host, port, user, pass).use { session ->
+            withPooledSession(key) { session ->
                 val sizeReply = session.sendCommand("SIZE $remoteFilePath")
                 val totalSize = if (sizeReply.code == 213) {
                     sizeReply.message.removePrefix("213").trim().toLongOrNull() ?: 0L
@@ -279,7 +461,8 @@ object FtpClientEngine {
         CoreArchiveEngine.resetProgress(localFile.length(), 1L)
 
         return try {
-            connectAndLogin(host, port, user, pass).use { session ->
+            val key = makeKey(host, port, user, pass, passiveMode)
+            withPooledSession(key) { session ->
                 val parentRemote = remoteDestPath.substringBeforeLast('/', "")
                 if (parentRemote.isNotEmpty() && parentRemote != "/") {
                     session.sendCommand("MKD $parentRemote")
@@ -330,11 +513,11 @@ object FtpClientEngine {
         passiveMode: Boolean
     ): Boolean {
         return try {
-            connectAndLogin(host, port, user, pass).use { session ->
+            val key = makeKey(host, port, user, pass, passiveMode)
+            withPooledSession(key) { session ->
                 if (isDirectory) {
                     val rmd = session.sendCommand("RMD $remotePath")
-                    if (rmd.code in 200..299) return true
-                    // If folder is non-empty, recursively delete its children
+                    if (rmd.code in 200..299) return@withPooledSession true
                     deleteDirectoryRecursive(session, host.trim(), passiveMode, remotePath)
                 } else {
                     val dele = session.sendCommand("DELE $remotePath")
@@ -385,12 +568,14 @@ object FtpClientEngine {
         user: String,
         pass: String,
         oldRemotePath: String,
-        newRemotePath: String
+        newRemotePath: String,
+        passiveMode: Boolean = true
     ): Boolean {
         return try {
-            connectAndLogin(host, port, user, pass).use { session ->
+            val key = makeKey(host, port, user, pass, passiveMode)
+            withPooledSession(key) { session ->
                 val rnfr = session.sendCommand("RNFR $oldRemotePath")
-                if (rnfr.code !in 300..399) return false
+                if (rnfr.code !in 300..399) return@withPooledSession false
                 val rnto = session.sendCommand("RNTO $newRemotePath")
                 rnto.code in 200..299
             }
@@ -404,10 +589,12 @@ object FtpClientEngine {
         port: Int,
         user: String,
         pass: String,
-        remotePath: String
+        remotePath: String,
+        passiveMode: Boolean = true
     ): Boolean {
         return try {
-            connectAndLogin(host, port, user, pass).use { session ->
+            val key = makeKey(host, port, user, pass, passiveMode)
+            withPooledSession(key) { session ->
                 val mkd = session.sendCommand("MKD $remotePath")
                 mkd.code in 200..299
             }
@@ -437,7 +624,6 @@ object FtpClientEngine {
 
         val first = trimmed[0]
         if (first == 'd' || first == '-' || first == 'l' || first == 'b' || first == 'c') {
-            // Unix ls -l format used by RouterOS, vsftpd, proftpd, etc.
             val matcher = Regex("^([dlbcps\\-rwxstST]{10})\\s+\\d+\\s+\\S+\\s+\\S+\\s+(\\d+)\\s+([A-Za-z]{3}\\s+\\d+\\s+[\\d:]+)\\s+(.+)$")
                 .find(trimmed)
             val nameRaw: String
@@ -446,7 +632,6 @@ object FtpClientEngine {
                 sizeBytes = matcher.groupValues[2].toLongOrNull() ?: 0L
                 nameRaw = matcher.groupValues[4].trim()
             } else {
-                // Generic 9-token split fallback
                 val tokens = trimmed.split(Regex("\\s+"), limit = 9)
                 if (tokens.size < 9) return null
                 sizeBytes = tokens[4].toLongOrNull() ?: 0L
@@ -471,7 +656,6 @@ object FtpClientEngine {
             )
         }
 
-        // DOS / Windows FTP listing fallback
         val dosMatch = Regex("^\\d{2}-\\d{2}-\\d{2,4}\\s+\\d{2}:\\d{2}(?:AM|PM)?\\s+(<DIR>|\\d+)\\s+(.+)$", RegexOption.IGNORE_CASE)
             .find(trimmed)
         if (dosMatch != null) {

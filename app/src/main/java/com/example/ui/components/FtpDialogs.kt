@@ -75,6 +75,7 @@ fun FtpPanelLoginView(
     var passwordVisible by remember { mutableStateOf(false) }
     var initialPath by remember(profile.id, profile.initialPath) { mutableStateOf(profile.initialPath) }
     var passiveMode by remember(profile.id, profile.passiveMode) { mutableStateOf(profile.passiveMode) }
+    var useFtps by remember(profile.id, profile.useFtps) { mutableStateOf(profile.useFtps) }
 
     val canSubmit = !isConnecting && host.isNotBlank() && (portText.toIntOrNull() in 1..65535)
 
@@ -219,6 +220,32 @@ fun FtpPanelLoginView(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "FTPS (TLS)",
+                        style = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary)
+                    )
+                    Text(
+                        text = "Requires native Rust build with --features ftps",
+                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                    )
+                }
+                Switch(
+                    checked = useFtps,
+                    onCheckedChange = { useFtps = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AmoledBlack,
+                        checkedTrackColor = ZArchiverGreen
+                    ),
+                    modifier = Modifier.testTag("panel_ftp_ftps_switch")
+                )
+            }
+
             Spacer(modifier = Modifier.height(4.dp))
 
             Row(
@@ -241,7 +268,8 @@ fun FtpPanelLoginView(
                             initialPath = initialPath.trim().ifEmpty { "/" }.let {
                                 if (it.startsWith("/")) it else "/$it"
                             },
-                            passiveMode = passiveMode
+                            passiveMode = passiveMode,
+                            useFtps = useFtps
                         )
                         onConnect(updated)
                     },
@@ -275,6 +303,7 @@ fun FtpProfileDialog(
     var passwordVisible by remember { mutableStateOf(false) }
     var initialPath by remember(initialProfile) { mutableStateOf(initialProfile?.initialPath ?: "/") }
     var passiveMode by remember(initialProfile) { mutableStateOf(initialProfile?.passiveMode ?: true) }
+    var useFtps by remember(initialProfile) { mutableStateOf(initialProfile?.useFtps ?: false) }
 
     val canSubmit = host.isNotBlank() && (portText.toIntOrNull() in 1..65535)
 
@@ -291,7 +320,8 @@ fun FtpProfileDialog(
             username = username.trim(),
             password = password,
             initialPath = cleanPath,
-            passiveMode = passiveMode
+            passiveMode = passiveMode,
+            useFtps = useFtps
         )
     }
 
@@ -416,6 +446,32 @@ fun FtpProfileDialog(
                         checkedTrackColor = ZArchiverGreen
                     ),
                     modifier = Modifier.testTag("ftp_pasv_switch")
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "FTPS (TLS)",
+                        style = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary)
+                    )
+                    Text(
+                        text = "Requires native Rust build with --features ftps",
+                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
+                    )
+                }
+                Switch(
+                    checked = useFtps,
+                    onCheckedChange = { useFtps = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AmoledBlack,
+                        checkedTrackColor = ZArchiverGreen
+                    ),
+                    modifier = Modifier.testTag("ftp_ftps_switch")
                 )
             }
 

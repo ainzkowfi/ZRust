@@ -1,12 +1,200 @@
 use crate::fs_ops::is_archive_name;
 use crate::index_bin::{write_binary_index, IndexEntry};
 use crate::progress::GLOBAL_PROGRESS;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::ToSocketAddrs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use suppaftp::types::{FileType, Mode};
 use suppaftp::FtpStream;
+
+// Optional FTPS note: when compiled with `--features ftps`, `suppaftp/rustls`
+// is enabled so a future `RustlsFtpStream` + `RustlsConnector` path can upgrade
+// cleartext control/data sockets without impacting default NDK builds.
+
+const MAX_CACHED_SESSIONS: usize = 4;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct SessionKey {
+    host: String,
+    port: u16,
+    user: String,
+    pass: String,
+    passive_mode: bool,
+}
+
+impl SessionKey {
+    fn new(host: &str, port: u16, user: &str, pass: &str, passive_mode: bool) -> Self {
+        Self {
+            host: host.trim().to_string(),
+            port,
+            user: user.to_string(),
+            pass: pass.to_string(),
+            passive_mode,
+        }
+    }
+}
+
+static SESSION_CACHE: OnceLock<Mutex<HashMap<SessionKey, FtpStream>>> = OnceLock::new();
+static SESSION_IDS: OnceLock<Mutex<HashMap<String, SessionKey>>> = OnceLock::new();
+
+fn session_cache() -> &'static Mutex<HashMap<SessionKey, FtpStream>> {
+    SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_ids() -> &'static Mutex<HashMap<String, SessionKey>> {
+    SESSION_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn take_cached_session(key: &SessionKey) -> Option<FtpStream> {
+    let mut guard = session_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(key)
+}
+
+fn store_cached_session(key: &SessionKey, stream: FtpStream) {
+    let mut guard = session_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_CACHED_SESSIONS && !guard.contains_key(key) {
+        if let Some(evict_key) = guard.keys().next().cloned() {
+            if let Some(mut stale) = guard.remove(&evict_key) {
+                let _ = stale.quit();
+            }
+        }
+    }
+    guard.insert(key.clone(), stream);
+}
+
+fn connect_and_login(key: &SessionKey) -> Result<FtpStream, String> {
+    let addr_str = format!("{}:{}", key.host, key.port);
+    let sock_addr = addr_str
+        .parse()
+        .or_else(|_| {
+            addr_str
+                .to_socket_addrs()
+                .map_err(|e| format!("DNS resolution failed: {}", e))?
+                .next()
+                .ok_or_else(|| "No address found for host".to_string())
+        })?;
+
+    let mut ftp = FtpStream::connect_timeout(sock_addr, Duration::from_secs(12))
+        .map_err(|e| format!("Connect failed: {}", e))?;
+
+    let _ = ftp.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = ftp.get_ref().set_write_timeout(Some(Duration::from_secs(30)));
+
+    let login_user = if key.user.is_empty() {
+        "anonymous"
+    } else {
+        key.user.as_str()
+    };
+    ftp.login(login_user, &key.pass)
+        .map_err(|e| format!("Login failed: {}", e))?;
+
+    ftp.set_mode(if key.passive_mode {
+        Mode::Passive
+    } else {
+        Mode::Active
+    });
+    let _ = ftp.transfer_type(FileType::Binary);
+    Ok(ftp)
+}
+
+pub fn ftp_connect(
+    session_id: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    passive_mode: bool,
+) -> Result<(), String> {
+    let key = SessionKey::new(host, port, user, pass, passive_mode);
+    if !session_id.is_empty() {
+        let _ = ftp_disconnect(session_id);
+    }
+    let stream = connect_and_login(&key)?;
+    store_cached_session(&key, stream);
+    if !session_id.is_empty() {
+        let mut ids = session_ids().lock().unwrap_or_else(|e| e.into_inner());
+        ids.insert(session_id.to_string(), key);
+    }
+    Ok(())
+}
+
+pub fn ftp_disconnect(session_id: &str) -> bool {
+    let key = {
+        let mut ids = session_ids().lock().unwrap_or_else(|e| e.into_inner());
+        ids.remove(session_id)
+    };
+    if let Some(k) = key {
+        if let Some(mut stream) = take_cached_session(&k) {
+            let _ = stream.quit();
+            return true;
+        }
+    }
+    false
+}
+
+pub fn ftp_keep_alive(session_id: &str) -> bool {
+    let key = {
+        let ids = session_ids().lock().unwrap_or_else(|e| e.into_inner());
+        ids.get(session_id).cloned()
+    };
+    let Some(key) = key else {
+        return false;
+    };
+    with_session(&key, |ftp| {
+        ftp.noop().map_err(|e| format!("NOOP failed: {}", e))
+    })
+    .is_ok()
+}
+
+/// Runs `op` on a cached FTP session for `key`, reconnecting once automatically
+/// if a reused socket fails (e.g., idle server timeout or broken pipe).
+fn with_session<T, F>(key: &SessionKey, mut op: F) -> Result<T, String>
+where
+    F: FnMut(&mut FtpStream) -> Result<T, String>,
+{
+    let cached = take_cached_session(key);
+    let had_cached = cached.is_some();
+    let mut stream = match cached {
+        Some(s) => s,
+        None => connect_and_login(key)?,
+    };
+
+    match op(&mut stream) {
+        Ok(val) => {
+            if !GLOBAL_PROGRESS.is_cancelled() {
+                store_cached_session(key, stream);
+            } else {
+                let _ = stream.quit();
+            }
+            Ok(val)
+        }
+        Err(first_err) => {
+            let _ = stream.quit();
+            if !had_cached || GLOBAL_PROGRESS.is_cancelled() {
+                return Err(first_err);
+            }
+            let mut fresh = connect_and_login(key)?;
+            match op(&mut fresh) {
+                Ok(val) => {
+                    if !GLOBAL_PROGRESS.is_cancelled() {
+                        store_cached_session(key, fresh);
+                    } else {
+                        let _ = fresh.quit();
+                    }
+                    Ok(val)
+                }
+                Err(retry_err) => {
+                    let _ = fresh.quit();
+                    Err(retry_err)
+                }
+            }
+        }
+    }
+}
 
 struct ProgressReader<R: Read> {
     inner: R,
@@ -23,43 +211,6 @@ impl<R: Read> Read for ProgressReader<R> {
         }
         Ok(n)
     }
-}
-
-fn connect_and_login(
-    host: &str,
-    port: u16,
-    user: &str,
-    pass: &str,
-    passive_mode: bool,
-) -> Result<FtpStream, String> {
-    let addr = format!("{}:{}", host.trim(), port);
-    let mut ftp = FtpStream::connect_timeout(
-        addr.parse()
-            .or_else(|_| {
-                use std::net::ToSocketAddrs;
-                addr.to_socket_addrs()
-                    .map_err(|e| format!("DNS resolution failed: {}", e))?
-                    .next()
-                    .ok_or_else(|| "No address found for host".to_string())
-            })?,
-        Duration::from_secs(12),
-    )
-    .map_err(|e| format!("Connect failed: {}", e))?;
-
-    let _ = ftp.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = ftp.get_ref().set_write_timeout(Some(Duration::from_secs(30)));
-
-    let login_user = if user.is_empty() { "anonymous" } else { user };
-    ftp.login(login_user, pass)
-        .map_err(|e| format!("Login failed: {}", e))?;
-
-    ftp.set_mode(if passive_mode {
-        Mode::Passive
-    } else {
-        Mode::Active
-    });
-    let _ = ftp.transfer_type(FileType::Binary);
-    Ok(ftp)
 }
 
 fn join_remote(base: &str, name: &str) -> String {
@@ -159,19 +310,18 @@ pub fn ftp_connect_and_list(
     passive_mode: bool,
     index_out_path: &str,
 ) -> Result<String, String> {
-    let mut ftp = connect_and_login(host, port, user, pass, passive_mode)?;
+    let key = SessionKey::new(host, port, user, pass, passive_mode);
     let target = if remote_path.trim().is_empty() {
         "/"
     } else {
         remote_path.trim()
     };
-    ftp.cwd(target)
-        .map_err(|e| format!("Failed to open {}: {}", target, e))?;
 
-    let lines = ftp
-        .list(None)
-        .map_err(|e| format!("LIST failed: {}", e))?;
-    let _ = ftp.quit();
+    let lines = with_session(&key, |ftp| {
+        ftp.cwd(target)
+            .map_err(|e| format!("Failed to open {}: {}", target, e))?;
+        ftp.list(None).map_err(|e| format!("LIST failed: {}", e))
+    })?;
 
     let mut entries = Vec::with_capacity(lines.len());
     for line in &lines {
@@ -194,22 +344,18 @@ pub fn ftp_download(
     local_dest_path: &str,
     passive_mode: bool,
 ) -> bool {
-    let Ok(mut ftp) = connect_and_login(host, port, user, pass, passive_mode) else {
-        GLOBAL_PROGRESS.finish(false);
-        return false;
-    };
-
-    let total_size = ftp.size(remote_file_path).unwrap_or(0) as u64;
-    GLOBAL_PROGRESS.reset(total_size, 1);
-
+    let key = SessionKey::new(host, port, user, pass, passive_mode);
     let dest = Path::new(local_dest_path);
     if let Some(parent) = dest.parent() {
         let _ = fs::create_dir_all(parent);
     }
 
-    let ok = ftp
-        .retr(remote_file_path, |reader| {
-            let file = File::create(dest).map_err(|e| suppaftp::FtpError::ConnectionError(e))?;
+    let ok = with_session(&key, |ftp| {
+        let total_size = ftp.size(remote_file_path).unwrap_or(0) as u64;
+        GLOBAL_PROGRESS.reset(total_size, 1);
+
+        ftp.retr(remote_file_path, |reader| {
+            let file = File::create(dest).map_err(suppaftp::FtpError::ConnectionError)?;
             let mut writer = BufWriter::with_capacity(128 * 1024, file);
             let mut buf = vec![0u8; 128 * 1024];
             loop {
@@ -235,13 +381,16 @@ pub fn ftp_download(
                 .map_err(suppaftp::FtpError::ConnectionError)?;
             Ok(())
         })
-        .is_ok();
+        .map_err(|e| format!("Download failed: {}", e))
+    })
+    .is_ok();
 
     if ok {
         GLOBAL_PROGRESS.inc_file();
+    } else if GLOBAL_PROGRESS.is_cancelled() {
+        let _ = fs::remove_file(dest);
     }
     GLOBAL_PROGRESS.finish(ok && !GLOBAL_PROGRESS.is_cancelled());
-    let _ = ftp.quit();
     ok
 }
 
@@ -254,34 +403,39 @@ pub fn ftp_upload(
     remote_dest_path: &str,
     passive_mode: bool,
 ) -> bool {
-    let Ok(file) = File::open(local_file_path) else {
-        GLOBAL_PROGRESS.finish(false);
-        return false;
-    };
-    let total_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    GLOBAL_PROGRESS.reset(total_size, 1);
-
-    let Ok(mut ftp) = connect_and_login(host, port, user, pass, passive_mode) else {
-        GLOBAL_PROGRESS.finish(false);
-        return false;
-    };
-
-    if let Some(parent) = Path::new(remote_dest_path).parent() {
-        let p = parent.to_string_lossy();
-        if !p.is_empty() && p != "/" {
-            let _ = ftp.mkdir(p.as_ref());
+    let total_size = match fs::metadata(local_file_path) {
+        Ok(m) => m.len(),
+        Err(_) => {
+            GLOBAL_PROGRESS.finish(false);
+            return false;
         }
-    }
-
-    let mut reader = ProgressReader {
-        inner: BufReader::with_capacity(128 * 1024, file),
     };
-    let ok = ftp.put_file(remote_dest_path, &mut reader).is_ok();
+    let key = SessionKey::new(host, port, user, pass, passive_mode);
+
+    let ok = with_session(&key, |ftp| {
+        let file =
+            File::open(local_file_path).map_err(|e| format!("Cannot open local file: {}", e))?;
+        GLOBAL_PROGRESS.reset(total_size, 1);
+
+        if let Some(parent) = Path::new(remote_dest_path).parent() {
+            let p = parent.to_string_lossy();
+            if !p.is_empty() && p != "/" {
+                let _ = ftp.mkdir(p.as_ref());
+            }
+        }
+
+        let mut reader = ProgressReader {
+            inner: BufReader::with_capacity(128 * 1024, file),
+        };
+        ftp.put_file(remote_dest_path, &mut reader)
+            .map_err(|e| format!("Upload failed: {}", e))
+    })
+    .is_ok();
+
     if ok {
         GLOBAL_PROGRESS.inc_file();
     }
     GLOBAL_PROGRESS.finish(ok && !GLOBAL_PROGRESS.is_cancelled());
-    let _ = ftp.quit();
     ok
 }
 
@@ -294,16 +448,20 @@ pub fn ftp_delete(
     is_directory: bool,
     passive_mode: bool,
 ) -> bool {
-    let Ok(mut ftp) = connect_and_login(host, port, user, pass, passive_mode) else {
-        return false;
-    };
-    let ok = if is_directory {
-        ftp.rmdir(remote_path).is_ok() || ftp.rm(remote_path).is_ok()
-    } else {
-        ftp.rm(remote_path).is_ok() || ftp.rmdir(remote_path).is_ok()
-    };
-    let _ = ftp.quit();
-    ok
+    let key = SessionKey::new(host, port, user, pass, passive_mode);
+    with_session(&key, |ftp| {
+        let ok = if is_directory {
+            ftp.rmdir(remote_path).is_ok() || ftp.rm(remote_path).is_ok()
+        } else {
+            ftp.rm(remote_path).is_ok() || ftp.rmdir(remote_path).is_ok()
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("Delete failed".to_string())
+        }
+    })
+    .is_ok()
 }
 
 pub fn ftp_rename(
@@ -315,12 +473,12 @@ pub fn ftp_rename(
     new_remote_path: &str,
     passive_mode: bool,
 ) -> bool {
-    let Ok(mut ftp) = connect_and_login(host, port, user, pass, passive_mode) else {
-        return false;
-    };
-    let ok = ftp.rename(old_remote_path, new_remote_path).is_ok();
-    let _ = ftp.quit();
-    ok
+    let key = SessionKey::new(host, port, user, pass, passive_mode);
+    with_session(&key, |ftp| {
+        ftp.rename(old_remote_path, new_remote_path)
+            .map_err(|e| format!("Rename failed: {}", e))
+    })
+    .is_ok()
 }
 
 pub fn ftp_mkdir(
@@ -331,10 +489,10 @@ pub fn ftp_mkdir(
     remote_path: &str,
     passive_mode: bool,
 ) -> bool {
-    let Ok(mut ftp) = connect_and_login(host, port, user, pass, passive_mode) else {
-        return false;
-    };
-    let ok = ftp.mkdir(remote_path).is_ok();
-    let _ = ftp.quit();
-    ok
+    let key = SessionKey::new(host, port, user, pass, passive_mode);
+    with_session(&key, |ftp| {
+        ftp.mkdir(remote_path)
+            .map_err(|e| format!("Mkdir failed: {}", e))
+    })
+    .is_ok()
 }

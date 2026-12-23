@@ -1,3 +1,4 @@
+use crate::index_bin::write_len_prefixed;
 use crate::progress::GLOBAL_PROGRESS;
 use rayon::prelude::*;
 use std::fs::{self, File};
@@ -94,6 +95,8 @@ pub fn analyze_storage_to_bin(root_path: &str, out_path: &str) -> io::Result<()>
 }
 
 fn write_analysis_bin(out_path: &str, entries: &[StorageEntry]) -> io::Result<()> {
+    let count = u32::try_from(entries.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Too many analysis entries"))?;
     if let Some(parent) = Path::new(out_path).parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -102,22 +105,14 @@ fn write_analysis_bin(out_path: &str, entries: &[StorageEntry]) -> io::Result<()
 
     w.write_all(MAGIC)?;
     w.write_all(&VERSION.to_le_bytes())?;
-    w.write_all(&(entries.len() as u32).to_le_bytes())?;
+    w.write_all(&count.to_le_bytes())?;
 
     for e in entries {
         w.write_all(&[if e.is_dir { 1u8 } else { 0u8 }])?;
         w.write_all(&e.size_bytes.to_le_bytes())?;
         w.write_all(&e.file_count.to_le_bytes())?;
-
-        let nb = e.name.as_bytes();
-        let nlen = nb.len().min(u16::MAX as usize) as u16;
-        w.write_all(&nlen.to_le_bytes())?;
-        w.write_all(&nb[..nlen as usize])?;
-
-        let pb = e.path.as_bytes();
-        let plen = pb.len().min(u16::MAX as usize) as u16;
-        w.write_all(&plen.to_le_bytes())?;
-        w.write_all(&pb[..plen as usize])?;
+        write_len_prefixed(&mut w, e.name.as_bytes())?;
+        write_len_prefixed(&mut w, e.path.as_bytes())?;
     }
 
     w.flush()

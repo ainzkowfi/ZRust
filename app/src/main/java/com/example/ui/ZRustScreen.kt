@@ -20,6 +20,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,6 +45,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,7 +53,9 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
@@ -88,6 +92,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -102,6 +107,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -132,12 +138,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.installer.PackageInstallerHelper
+import com.example.model.FtpConnectionState
 import com.example.model.ShizukuStatus
 import com.example.model.SortField
 import com.example.ui.components.ArchiveActionSheet
 import com.example.ui.components.ArchiveInfoDialog
 import com.example.ui.components.BatchRenameDialog
 import com.example.ui.components.ChecksumDialog
+import com.example.ui.components.CollapsibleProgressPill
+import com.example.ui.components.ConflictResolverDialog
 import com.example.ui.components.CreateArchiveDialog
 import com.example.ui.components.CreateFolderDialog
 import com.example.ui.components.DeleteConfirmDialog
@@ -148,6 +157,7 @@ import com.example.ui.components.FileActionSheet
 import com.example.ui.components.FileRowItem
 import com.example.ui.components.FirstUsePermissionsDialog
 import com.example.ui.components.FolderActionSheet
+import com.example.ui.components.FtpDisconnectConfirmDialog
 import com.example.ui.components.FtpPanelLoginView
 import com.example.ui.components.FtpProfileDialog
 import com.example.ui.components.InstallerActionSheet
@@ -156,6 +166,7 @@ import com.example.ui.components.PropertiesDialog
 import com.example.ui.components.QuickJumpDrawerSheet
 import com.example.ui.components.RenameDialog
 import com.example.ui.components.SettingsSheet
+import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.theme.AmberFolder
 import com.example.ui.theme.AmoledBlack
 import com.example.ui.theme.CharcoalTopBar
@@ -229,7 +240,8 @@ fun ZRustScreen(
             state = textState,
             onClose = { viewModel.closeTextViewer() },
             onSave = { newContent -> viewModel.saveTextViewerContent(newContent) },
-            onOpenWith = { viewModel.openFileWithChooser(textState.filePath) }
+            onOpenWith = { viewModel.openFileWithChooser(textState.filePath) },
+            onToggleEncoding = { enc -> viewModel.reloadTextViewerEncoding(enc) }
         )
         return
     }
@@ -384,19 +396,48 @@ fun ZRustScreen(
         }
     }
 
-    BackHandler {
-        if (fabExpanded) {
-            fabExpanded = false
-        } else if (uiState.isSearchActive) {
-            viewModel.setSearchActive(false)
-        } else if (!viewModel.navigateUp()) {
-            onExitApp()
-        }
-    }
-
     val activePanel = uiState.activePanel
     val oppositePanel = uiState.oppositePanel
     val activeListState = listStates[activePanel.panelIndex]
+
+    var showFloatingUpOnScroll by remember { mutableStateOf(true) }
+    LaunchedEffect(
+        activePanel.panelIndex,
+        activePanel.currentPath,
+        activePanel.ftpCurrentPath,
+        activePanel.archiveSubPath,
+        activePanel.browsingArchivePath
+    ) {
+        showFloatingUpOnScroll = true
+    }
+    LaunchedEffect(activeListState) {
+        var lastIndex = activeListState.firstVisibleItemIndex
+        var lastOffset = activeListState.firstVisibleItemScrollOffset
+        snapshotFlow { activeListState.firstVisibleItemIndex to activeListState.firstVisibleItemScrollOffset }
+            .collect { (idx, off) ->
+                if (idx == 0 && off == 0) {
+                    showFloatingUpOnScroll = true
+                } else if (idx > lastIndex || (idx == lastIndex && off > lastOffset + 12)) {
+                    showFloatingUpOnScroll = false
+                } else if (idx < lastIndex || (idx == lastIndex && off < lastOffset - 12)) {
+                    showFloatingUpOnScroll = true
+                }
+                lastIndex = idx
+                lastOffset = off
+            }
+    }
+
+    BackHandler {
+        val atFtpRoot = activePanel.isBrowsingFtp &&
+            (activePanel.ftpNeedsLogin || activePanel.ftpCurrentPath.trimEnd('/').ifEmpty { "/" } == "/")
+        when {
+            fabExpanded -> fabExpanded = false
+            uiState.isSearchActive -> viewModel.setSearchActive(false)
+            activePanel.selectedPaths.isNotEmpty() -> viewModel.navigateUp()
+            atFtpRoot -> viewModel.requestDisconnectFtpConfirmation(activePanel.panelIndex)
+            !viewModel.navigateUp() -> onExitApp()
+        }
+    }
 
     val isMultiSelect = activePanel.selectedPaths.isNotEmpty()
     val showBottomBar = isMultiSelect || (uiState.clipboard != null && activePanel.browsingArchivePath == null && !activePanel.ftpNeedsLogin)
@@ -681,26 +722,96 @@ fun ZRustScreen(
 
                 HorizontalDivider(thickness = 1.dp, color = HairlineDivider)
 
-                // Flat Tappable Path Bar for the Active Panel -> opens Shortcuts drawer
+                // Clickable Breadcrumb Path Bar with live FTP status dot + Shortcuts trigger
+                val breadcrumbScroll = rememberScrollState()
+                val activeFtp = activePanel.activeFtpProfile
+                val breadcrumbs: List<Pair<String, () -> Unit>> = remember(
+                    activePanel.panelIndex,
+                    activePanel.currentPath,
+                    activePanel.browsingArchivePath,
+                    activePanel.archiveSubPath,
+                    activePanel.activeFtpProfile,
+                    activePanel.ftpCurrentPath,
+                    activePanel.ftpNeedsLogin
+                ) {
+                    when {
+                        activeFtp != null && activePanel.ftpNeedsLogin -> {
+                            listOf("${activeFtp.host}:${activeFtp.port}" to { viewModel.setShowShortcuts(true) })
+                        }
+                        activeFtp != null -> {
+                            val parts = activePanel.ftpCurrentPath.trim('/').split('/').filter { it.isNotEmpty() }
+                            buildList {
+                                add("/" to { viewModel.navigateFtpTo("/", panelIndex = activePanel.panelIndex) })
+                                var acc = ""
+                                for (seg in parts) {
+                                    acc = "$acc/$seg"
+                                    val target = acc
+                                    add(seg to { viewModel.navigateFtpTo(target, panelIndex = activePanel.panelIndex) })
+                                }
+                            }
+                        }
+                        activePanel.browsingArchivePath != null -> {
+                            val arcName = File(activePanel.browsingArchivePath).name
+                            val parts = activePanel.archiveSubPath.trim('/').split('/').filter { it.isNotEmpty() }
+                            buildList {
+                                add(arcName to { viewModel.navigateArchiveSubPath("", activePanel.panelIndex) })
+                                var acc = ""
+                                for (seg in parts) {
+                                    acc = if (acc.isEmpty()) seg else "$acc/$seg"
+                                    val target = acc
+                                    add(seg to { viewModel.navigateArchiveSubPath(target, activePanel.panelIndex) })
+                                }
+                            }
+                        }
+                        else -> {
+                            val parts = activePanel.currentPath.trim('/').split('/').filter { it.isNotEmpty() }
+                            buildList {
+                                add("/" to { viewModel.navigateTo("/", panelIndex = activePanel.panelIndex) })
+                                var acc = ""
+                                for (seg in parts) {
+                                    acc = "$acc/$seg"
+                                    val target = acc
+                                    add(seg to { viewModel.navigateTo(target, panelIndex = activePanel.panelIndex) })
+                                }
+                            }
+                        }
+                    }
+                }
+                LaunchedEffect(breadcrumbs) {
+                    breadcrumbScroll.animateScrollTo(breadcrumbScroll.maxValue)
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(38.dp)
+                        .height(44.dp)
                         .background(SurfaceElevated)
-                        .clickable { viewModel.setShowShortcuts(true) }
-                        .padding(start = 14.dp, end = 6.dp)
+                        .padding(start = 10.dp, end = 2.dp)
                         .testTag("top_path_bar"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val activeFtp = activePanel.activeFtpProfile
                     if (activeFtp != null) {
+                        val dotColor = when (activePanel.ftpConnectionState) {
+                            FtpConnectionState.CONNECTED -> ZArchiverGreen
+                            FtpConnectionState.CONNECTING,
+                            FtpConnectionState.RECONNECTING -> WarningAmber
+                            FtpConnectionState.DISCONNECTED -> TextMuted
+                        }
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                                .testTag("ftp_status_dot")
+                        )
                         Text(
                             text = if (activePanel.ftpNeedsLogin) "FTP LOGIN • ${activeFtp.label}" else "FTP • ${activeFtp.label}",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 color = TextCodeBlue,
                                 fontWeight = FontWeight.Bold
                             ),
-                            modifier = Modifier.padding(end = 8.dp)
+                            modifier = Modifier.padding(end = 6.dp)
                         )
                     } else if (activePanel.browsingArchivePath != null) {
                         Text(
@@ -709,81 +820,118 @@ fun ZRustScreen(
                                 color = ZArchiverGreen,
                                 fontWeight = FontWeight.Bold
                             ),
-                            modifier = Modifier.padding(end = 8.dp)
+                            modifier = Modifier.padding(end = 6.dp)
                         )
                     }
-                    val displayPath = when {
-                        activeFtp != null && activePanel.ftpNeedsLogin -> "${activeFtp.host}:${activeFtp.port}"
-                        activeFtp != null -> activePanel.ftpCurrentPath
-                        activePanel.browsingArchivePath != null -> {
-                            val arcName = File(activePanel.browsingArchivePath).name
-                            if (activePanel.archiveSubPath.isEmpty()) arcName else "$arcName/${activePanel.archiveSubPath}"
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(breadcrumbScroll),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        breadcrumbs.forEachIndexed { idx, (label, onJump) ->
+                            val isLast = idx == breadcrumbs.lastIndex
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(onClick = onJump)
+                                    .padding(horizontal = 4.dp, vertical = 4.dp)
+                                    .testTag("breadcrumb_$idx"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = if (isLast) TextPrimary else TextSecondary,
+                                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
+                            if (!isLast) {
+                                Icon(
+                                    imageVector = Icons.Filled.ChevronRight,
+                                    contentDescription = null,
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
-                        else -> activePanel.currentPath
                     }
-                    Text(
-                        text = displayPath,
-                        style = MaterialTheme.typography.bodySmall.copy(color = TextPrimary),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
                     if (activeFtp != null) {
                         IconButton(
-                            onClick = { viewModel.disconnectFtp(activePanel.panelIndex) },
+                            onClick = { viewModel.requestDisconnectFtpConfirmation(activePanel.panelIndex) },
                             modifier = Modifier
-                                .size(34.dp)
+                                .minimumInteractiveComponentSize()
                                 .testTag("ftp_disconnect_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
                                 contentDescription = "Disconnect FTP",
                                 tint = TextSecondary,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
-                    Icon(
-                        imageVector = Icons.Filled.ArrowDropDown,
-                        contentDescription = "Shortcuts",
-                        tint = ZArchiverGreen,
-                        modifier = Modifier.padding(end = 6.dp)
-                    )
+                    IconButton(
+                        onClick = { viewModel.setShowShortcuts(true) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("open_shortcuts_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ArrowDropDown,
+                            contentDescription = "Shortcuts",
+                            tint = ZArchiverGreen
+                        )
+                    }
                 }
                 HorizontalDivider(thickness = 1.dp, color = HairlineDivider)
             }
         },
         bottomBar = {
-            AnimatedVisibility(
-                visible = showBottomBar,
-                enter = slideInVertically { it } + fadeIn(),
-                exit = slideOutVertically { it } + fadeOut()
-            ) {
-                if (isMultiSelect) {
-                    MultiSelectBottomBar(
-                        selectedCount = activePanel.selectedPaths.size,
-                        inArchiveView = activePanel.browsingArchivePath != null,
-                        inFtpView = activePanel.isBrowsingFtp,
-                        canDirectUploadToFtp = canDirectUploadToFtp,
-                        onUploadToFtp = { viewModel.uploadSelectedToOppositeFtp() },
-                        onCopy = { viewModel.copyOrMoveToOppositePanel(isCut = false) },
-                        onCut = { viewModel.copyOrMoveToOppositePanel(isCut = true) },
-                        onDownloadFtp = { viewModel.downloadSelectedFtpToOppositePanel() },
-                        onBatchRename = { viewModel.openBatchRename() },
-                        onDelete = { viewModel.setShowDeleteConfirm(true) },
-                        onCompress = { viewModel.setShowCreateArchive(true) },
-                        onSelectAll = { viewModel.selectAll() }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                val minimizedProgress = uiState.operationProgress
+                if (minimizedProgress != null && uiState.isProgressMinimized) {
+                    CollapsibleProgressPill(
+                        progress = minimizedProgress,
+                        onExpand = { viewModel.expandOperationProgress() },
+                        onCancel = { viewModel.cancelActiveOperation() },
+                        modifier = if (!showBottomBar) Modifier.windowInsetsPadding(WindowInsets.navigationBars) else Modifier
                     )
-                } else if (uiState.clipboard != null) {
-                    val clip = uiState.clipboard!!
-                    ClipboardPasteBar(
-                        itemCount = clip.paths.size,
-                        isCut = clip.isCut,
-                        isUploadingToFtp = activePanel.isFtpConnected && clip.sourceFtpProfile == null,
-                        isDownloadingFromFtp = !activePanel.isBrowsingFtp && clip.sourceFtpProfile != null,
-                        onCancel = { viewModel.cancelClipboard() },
-                        onPaste = { viewModel.pasteClipboardHere() }
-                    )
+                }
+                AnimatedVisibility(
+                    visible = showBottomBar,
+                    enter = slideInVertically { it } + fadeIn(),
+                    exit = slideOutVertically { it } + fadeOut()
+                ) {
+                    if (isMultiSelect) {
+                        MultiSelectBottomBar(
+                            selectedCount = activePanel.selectedPaths.size,
+                            inArchiveView = activePanel.browsingArchivePath != null,
+                            inFtpView = activePanel.isBrowsingFtp,
+                            canDirectUploadToFtp = canDirectUploadToFtp,
+                            onUploadToFtp = { viewModel.uploadSelectedToOppositeFtp() },
+                            onCopy = { viewModel.copyOrMoveToOppositePanel(isCut = false) },
+                            onCut = { viewModel.copyOrMoveToOppositePanel(isCut = true) },
+                            onDownloadFtp = { viewModel.downloadSelectedFtpToOppositePanel() },
+                            onBatchRename = { viewModel.openBatchRename() },
+                            onDelete = { viewModel.setShowDeleteConfirm(true) },
+                            onCompress = { viewModel.setShowCreateArchive(true) },
+                            onSelectAll = { viewModel.selectAll() }
+                        )
+                    } else if (uiState.clipboard != null) {
+                        val clip = uiState.clipboard!!
+                        ClipboardPasteBar(
+                            itemCount = clip.paths.size,
+                            isCut = clip.isCut,
+                            isUploadingToFtp = activePanel.isFtpConnected && clip.sourceFtpProfile == null,
+                            isDownloadingFromFtp = !activePanel.isBrowsingFtp && clip.sourceFtpProfile != null,
+                            onCancel = { viewModel.cancelClipboard() },
+                            onPaste = { viewModel.pasteClipboardHere() }
+                        )
+                    }
                 }
             }
         },
@@ -791,63 +939,85 @@ fun ZRustScreen(
             val hideFab = isMultiSelect ||
                 activePanel.browsingArchivePath != null ||
                 (activePanel.isBrowsingFtp && activePanel.ftpNeedsLogin)
-            if (!hideFab) {
+            val showFloatingUp = activePanel.canNavigateUp &&
+                preferences.showFloatingUpButton &&
+                showFloatingUpOnScroll &&
+                !isMultiSelect
+            if (!hideFab || showFloatingUp) {
                 Column(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars)
                 ) {
-                    AnimatedVisibility(visible = fabExpanded) {
-                        Column(
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                    AnimatedVisibility(visible = showFloatingUp && !fabExpanded) {
+                        SmallFloatingActionButton(
+                            onClick = { viewModel.navigateUp(activePanel.panelIndex) },
+                            containerColor = SurfaceSheet,
+                            contentColor = ZArchiverGreen,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("floating_up_fab")
                         ) {
-                            FabMenuOption(
-                                label = "New Folder",
-                                icon = Icons.Filled.CreateNewFolder,
-                                containerColor = AmberFolder,
-                                tag = "fab_new_folder",
-                                onClick = {
-                                    fabExpanded = false
-                                    viewModel.setShowCreateFolder(true)
-                                }
+                            Icon(
+                                imageVector = Icons.Filled.ArrowUpward,
+                                contentDescription = "Go up one folder"
                             )
-                            if (activePanel.isBrowsingFtp) {
-                                FabMenuOption(
-                                    label = "Upload Files",
-                                    icon = Icons.Filled.Upload,
-                                    containerColor = TextCodeBlue,
-                                    tag = "fab_ftp_upload",
-                                    onClick = {
-                                        fabExpanded = false
-                                        ftpUploadPickerLauncher.launch(arrayOf("*/*"))
-                                    }
-                                )
-                            } else {
-                                FabMenuOption(
-                                    label = "New Archive",
-                                    icon = Icons.Filled.Archive,
-                                    containerColor = ZArchiverGreen,
-                                    tag = "fab_new_archive",
-                                    onClick = {
-                                        fabExpanded = false
-                                        viewModel.setShowCreateArchive(true)
-                                    }
-                                )
-                            }
                         }
                     }
-                    FloatingActionButton(
-                        onClick = { fabExpanded = !fabExpanded },
-                        containerColor = ZArchiverGreen,
-                        contentColor = AmoledBlack,
-                        shape = CircleShape,
-                        modifier = Modifier.testTag("main_fab")
-                    ) {
-                        Icon(
-                            imageVector = if (fabExpanded) Icons.Filled.Close else Icons.Filled.Add,
-                            contentDescription = "Create folder or archive"
-                        )
+                    if (!hideFab) {
+                        AnimatedVisibility(visible = fabExpanded) {
+                            Column(
+                                horizontalAlignment = Alignment.End,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                FabMenuOption(
+                                    label = "New Folder",
+                                    icon = Icons.Filled.CreateNewFolder,
+                                    containerColor = AmberFolder,
+                                    tag = "fab_new_folder",
+                                    onClick = {
+                                        fabExpanded = false
+                                        viewModel.setShowCreateFolder(true)
+                                    }
+                                )
+                                if (activePanel.isBrowsingFtp) {
+                                    FabMenuOption(
+                                        label = "Upload Files",
+                                        icon = Icons.Filled.Upload,
+                                        containerColor = TextCodeBlue,
+                                        tag = "fab_ftp_upload",
+                                        onClick = {
+                                            fabExpanded = false
+                                            ftpUploadPickerLauncher.launch(arrayOf("*/*"))
+                                        }
+                                    )
+                                } else {
+                                    FabMenuOption(
+                                        label = "New Archive",
+                                        icon = Icons.Filled.Archive,
+                                        containerColor = ZArchiverGreen,
+                                        tag = "fab_new_archive",
+                                        onClick = {
+                                            fabExpanded = false
+                                            viewModel.setShowCreateArchive(true)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        FloatingActionButton(
+                            onClick = { fabExpanded = !fabExpanded },
+                            containerColor = ZArchiverGreen,
+                            contentColor = AmoledBlack,
+                            shape = CircleShape,
+                            modifier = Modifier.testTag("main_fab")
+                        ) {
+                            Icon(
+                                imageVector = if (fabExpanded) Icons.Filled.Close else Icons.Filled.Add,
+                                contentDescription = "Create folder or archive"
+                            )
+                        }
                     }
                 }
             }
@@ -1232,6 +1402,40 @@ fun ZRustScreen(
                                             .testTag("file_list_panel_$pageIdx"),
                                         contentPadding = PaddingValues(bottom = 88.dp)
                                     ) {
+                                    if (panel.canNavigateUp) {
+                                        item(key = "__parent_$pageIdx") {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(48.dp)
+                                                    .clickable { viewModel.navigateUp(pageIdx) }
+                                                    .padding(horizontal = 16.dp)
+                                                    .testTag("parent_dir_row_$pageIdx"),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.ArrowUpward,
+                                                    contentDescription = "Parent folder",
+                                                    tint = AmberFolder,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(14.dp))
+                                                Text(
+                                                    text = "..",
+                                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                                        color = TextPrimary,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = "Parent directory",
+                                                    style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
+                                                )
+                                            }
+                                            HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+                                        }
+                                    }
                                     if (displayedFiles.isEmpty() && !panel.isLoading) {
                                         item(key = "__empty_$pageIdx") {
                                             Column(
@@ -1453,6 +1657,8 @@ fun ZRustScreen(
             },
             onAddFtp = { viewModel.openAddFtpDialog() },
             onEditFtp = { profile -> viewModel.openEditFtpDialog(profile) },
+            onDuplicateFtp = { profile -> viewModel.duplicateFtpProfile(profile) },
+            onTestFtp = { profile -> viewModel.testFtpProfile(profile) },
             onDeleteFtp = { profile -> viewModel.deleteFtpProfile(profile) }
         )
     }
@@ -1485,6 +1691,7 @@ fun ZRustScreen(
             onToggleIncludePreReleases = { viewModel.toggleIncludePreReleases() },
             onUpdateRepoChanged = { repo -> viewModel.setUpdateRepo(repo) },
             onToggleFuseBypass = { viewModel.toggleFuseBypass() },
+            onToggleFloatingUpButton = { viewModel.toggleFloatingUpButton() },
             onDefaultArchiveSettingsChanged = { fmt, lvl ->
                 viewModel.setDefaultArchiveSettings(fmt, lvl)
             },
@@ -1651,9 +1858,41 @@ fun ZRustScreen(
     }
 
     uiState.operationProgress?.let { prog ->
-        OperationProgressDialog(
-            progress = prog,
-            onCancel = { viewModel.cancelActiveOperation() }
+        if (!uiState.isProgressMinimized) {
+            OperationProgressDialog(
+                progress = prog,
+                onCancel = { viewModel.cancelActiveOperation() },
+                onMinimize = { viewModel.minimizeOperationProgress() }
+            )
+        }
+    }
+
+    uiState.pendingConflictPrompt?.let { prompt ->
+        ConflictResolverDialog(
+            prompt = prompt,
+            onResolve = { action, applyToAll -> viewModel.resolveConflict(action, applyToAll) },
+            onCancel = { viewModel.cancelConflict() }
+        )
+    }
+
+    uiState.pendingUpdateDialogRelease?.let { release ->
+        UpdateAvailableDialog(
+            currentVersion = BuildConfig.VERSION_NAME,
+            release = release,
+            onDownload = {
+                viewModel.dismissUpdateDialog()
+                viewModel.downloadAvailableUpdate()
+            },
+            onLater = { viewModel.dismissUpdateDialog() },
+            onSkipVersion = { viewModel.skipUpdateVersion(release.tagName) }
+        )
+    }
+
+    uiState.pendingDisconnectFtpPanel?.let { (_, profile) ->
+        FtpDisconnectConfirmDialog(
+            serverLabel = profile.label,
+            onConfirmDisconnect = { viewModel.confirmDisconnectFtp() },
+            onDismiss = { viewModel.dismissDisconnectFtp() }
         )
     }
 }
@@ -1690,7 +1929,8 @@ private fun MultiSelectBottomBar(
         ) {
             if (inFtpView) {
                 BottomBarAction(Icons.Filled.Download, "Download", ZArchiverGreen, "bar_ftp_download", onDownloadFtp, Modifier.weight(1f))
-                BottomBarAction(Icons.Filled.ContentCopy, "Copy", TextPrimary, "bar_copy", onCopy, Modifier.weight(1f))
+                BottomBarAction(Icons.Filled.ContentCopy, "Copy →", TextPrimary, "bar_copy", onCopy, Modifier.weight(1f))
+                BottomBarAction(Icons.Filled.ContentCut, "Move →", TextPrimary, "bar_cut", onCut, Modifier.weight(1f))
                 if (selectedCount >= 2) {
                     BottomBarAction(
                         Icons.Filled.DriveFileRenameOutline,
@@ -1714,8 +1954,8 @@ private fun MultiSelectBottomBar(
                         Modifier.weight(1f)
                     )
                 }
-                BottomBarAction(Icons.Filled.ContentCopy, "Copy", TextPrimary, "bar_copy", onCopy, Modifier.weight(1f))
-                BottomBarAction(Icons.Filled.ContentCut, "Cut", TextPrimary, "bar_cut", onCut, Modifier.weight(1f))
+                BottomBarAction(Icons.Filled.ContentCopy, "Copy →", TextPrimary, "bar_copy", onCopy, Modifier.weight(1f))
+                BottomBarAction(Icons.Filled.ContentCut, "Move →", TextPrimary, "bar_cut", onCut, Modifier.weight(1f))
                 if (selectedCount >= 2 && !inArchiveView) {
                     BottomBarAction(
                         Icons.Filled.DriveFileRenameOutline,

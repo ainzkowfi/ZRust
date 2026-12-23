@@ -2,26 +2,45 @@
 name = "zrust_engine"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 description = "High-speed multi-threaded Rust filesystem and archive engine for ZRust"
 
 [lib]
 name = "zrust_engine"
 crate-type = ["cdylib"]
 
+[features]
+# Default enables pure-Rust RAR extraction via `unrar-rs`.
+# NOTICE: `unrar-rs` is derived from RARLAB's UnRAR source and carries the
+# UnRAR license restriction (read/extract only; must not be used to re-create
+# the RAR compression algorithm). Build with `--no-default-features` for a
+# build without UnRAR-restricted code.
+default = ["rar"]
+rar = ["dep:unrar-rs"]
+# Optional FTPS (TLS via rustls) — off by default to avoid compiling C/asm
+# crypto backends on Android NDK unless explicitly requested.
+ftps = ["suppaftp/rustls"]
+
 [dependencies]
 jni = "0.21"
 rayon = "1.10"
 memmap2 = "0.9"
-zip = { version = "2.2", default-features = false, features = ["deflate-flate2"] }
-sevenz-rust = { version = "0.6", features = ["compress"] }
+# Self-contained pure-Rust DEFLATE support without relying on implicit feature unification.
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+# Maintained fork of sevenz-rust; shares lzma-rust2 instead of legacy lzma-rust 0.1.x.
+sevenz-rust2 = { version = "0.27", features = ["compress", "aes256"] }
 tar = "0.4"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 bzip2 = { version = "0.5", default-features = false, features = ["libbz2-rs-sys"] }
+# Pure-Rust LZMA/XZ codec (Edition 2024 / MSRV >= 1.85).
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
+# Pure-Rust Zstandard decoder only (compression is unsupported and returns an error).
 ruzstd = "0.9"
-unrar-rs = "0.14"
+# Pure-Rust RAR reader/extractor (Edition 2024; see UnRAR license notice above).
+unrar-rs = { version = "0.14", optional = true }
+# Needed for raw SYS_copy_file_range syscall, sendfile, and geteuid() on Android.
+libc = "0.2"
 num_cpus = "1.16"
-once_cell = "1.20"
 crc32fast = "1.4"
 md-5 = "0.10"
 sha1 = "0.10"
@@ -30,6 +49,8 @@ walkdir = "2.5"
 suppaftp = { version = "6", default-features = false }
 
 [profile.release]
+# Peak throughput profile. If keeping each ABI .so strictly under ~2.5 MB is
+# preferred over peak decompression speed, switch `opt-level = "z"` (or "s").
 opt-level = 3
 lto = "fat"
 codegen-units = 1

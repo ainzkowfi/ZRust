@@ -106,6 +106,7 @@ fun SettingsSheet(
     onToggleIncludePreReleases: () -> Unit,
     onUpdateRepoChanged: (String) -> Unit,
     onToggleFuseBypass: () -> Unit,
+    onToggleFloatingUpButton: () -> Unit = {},
     onDefaultArchiveSettingsChanged: (CreateArchiveFormat, CompressionLevel) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onGrantInstallPermission: () -> Unit
@@ -605,6 +606,13 @@ fun SettingsSheet(
                 onCheckedChange = { onToggleFuseBypass() },
                 tag = "settings_fuse_bypass_switch"
             )
+            SettingsSwitchRow(
+                title = "Floating Up button",
+                subtitle = "Show floating ↑ mini-FAB above + when inside a subfolder",
+                checked = preferences.showFloatingUpButton,
+                onCheckedChange = { onToggleFloatingUpButton() },
+                tag = "settings_floating_up_switch"
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -741,7 +749,7 @@ fun SettingsSheet(
                     onClick = {
                         val normalized = AppUpdateManager.normalizeRepoSlug(repoInput)
                         if (normalized == null) {
-                            errorMsg = "Format must be owner/repo (e.g. kioshiDesu/ZRust)"
+                            errorMsg = "Format must be owner/repo (e.g. ainzkowfi/ZRust)"
                         } else {
                             onUpdateRepoChanged(normalized)
                             showEditRepoDialog = false

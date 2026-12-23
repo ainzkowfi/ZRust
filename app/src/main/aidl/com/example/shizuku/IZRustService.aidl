@@ -23,6 +23,10 @@ interface IZRustService {
     boolean ftpDelete(String host, int port, String user, String pass, String remotePath, boolean isDirectory, boolean passiveMode);
     boolean ftpRename(String host, int port, String user, String pass, String oldRemotePath, String newRemotePath, boolean passiveMode);
     boolean ftpMkdir(String host, int port, String user, String pass, String remotePath, boolean passiveMode);
+    String ftpConnect(String sessionId, String host, int port, String user, String pass, boolean passiveMode);
+    boolean ftpDisconnect(String sessionId);
+    boolean ftpKeepAlive(String sessionId);
+    boolean extractArchiveEntryToFile(String archivePath, String entryPath, String destDir, boolean fuseBypass);
     long[] getProgress();
     void cancelOperation();
 }

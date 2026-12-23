@@ -66,8 +66,17 @@ sealed class AppUpdateStatus {
 
 object AppUpdateManager {
 
-    const val DEFAULT_UPDATE_REPO = "kioshiDesu/ZRust"
+    const val DEFAULT_UPDATE_REPO = "ainzkowfi/ZRust"
     private val REPO_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+    sealed class CheckResult {
+        data object NotModified : CheckResult()
+        data class Checked(
+            val release: AppReleaseInfo,
+            val updateAvailable: Boolean,
+            val etag: String?
+        ) : CheckResult()
+    }
 
     fun normalizeRepoSlug(raw: String): String? {
         val trimmed = raw.trim()
@@ -140,41 +149,98 @@ object AppUpdateManager {
         currentVersionName: String,
         includePreReleases: Boolean
     ): Result<Pair<AppReleaseInfo, Boolean>> {
+        return checkLatestReleaseWithEtag(
+            repoSlug = repoSlug,
+            currentVersionName = currentVersionName,
+            currentVersionCode = 0,
+            includePreReleases = includePreReleases,
+            ifNoneMatchEtag = null
+        ).mapCatching { res ->
+            when (res) {
+                is CheckResult.Checked -> res.release to res.updateAvailable
+                CheckResult.NotModified -> throw IllegalStateException("Release metadata unchanged")
+            }
+        }
+    }
+
+    fun checkLatestReleaseWithEtag(
+        repoSlug: String,
+        currentVersionName: String,
+        currentVersionCode: Int = 0,
+        includePreReleases: Boolean,
+        ifNoneMatchEtag: String? = null
+    ): Result<CheckResult> {
         return runCatching {
             val cleanRepo = normalizeRepoSlug(repoSlug)
                 ?: throw IllegalArgumentException("Invalid GitHub repository format. Use owner/repo.")
 
-            val releaseJson = fetchBestReleaseJson(cleanRepo, includePreReleases)
+            val fetched = fetchBestReleaseJson(cleanRepo, includePreReleases, ifNoneMatchEtag)
+                ?: return@runCatching CheckResult.NotModified
+            val (releaseJson, etag) = fetched
             val parsed = parseReleaseJson(releaseJson, includePreReleases)
                 ?: throw IllegalStateException("No downloadable APK asset found in the latest GitHub release.")
 
-            val updateAvailable = isRemoteNewer(currentVersionName, parsed.tagName)
-            parsed to updateAvailable
+            val cmp = compareVersions(currentVersionName, parsed.tagName)
+            val updateAvailable = when {
+                cmp < 0 -> true
+                cmp > 0 -> false
+                currentVersionCode > 0 -> {
+                    val remoteBuild = extractBuildCodeFallback(parsed.tagName)
+                    remoteBuild != null && remoteBuild > currentVersionCode
+                }
+                else -> false
+            }
+            CheckResult.Checked(parsed, updateAvailable, etag)
         }
     }
 
-    private fun fetchBestReleaseJson(repo: String, includePreReleases: Boolean): JSONObject {
+    private fun extractBuildCodeFallback(tag: String): Int? {
+        val (nums, _) = parseVersion(tag)
+        if (nums.size < 2) return null
+        val maj = nums.getOrElse(0) { 0 }
+        val min = nums.getOrElse(1) { 0 }
+        val pat = nums.getOrElse(2) { 0 }
+        val code = maj * 10000 + min * 100 + pat
+        return code.takeIf { it > 0 }
+    }
+
+    private data class HttpResponse(val code: Int, val body: String, val etag: String?)
+
+    private fun fetchBestReleaseJson(
+        repo: String,
+        includePreReleases: Boolean,
+        ifNoneMatchEtag: String?
+    ): Pair<JSONObject, String?>? {
         if (!includePreReleases) {
-            val latestRes = httpGetJson("https://api.github.com/repos/$repo/releases/latest")
+            val latestRes = httpGetJson(
+                "https://api.github.com/repos/$repo/releases/latest",
+                ifNoneMatchEtag
+            )
             if (latestRes.isSuccess) {
-                val obj = JSONObject(latestRes.getOrThrow())
+                val resp = latestRes.getOrThrow()
+                if (resp.code == 304) return null
+                val obj = JSONObject(resp.body)
                 if (!obj.optBoolean("draft", false)) {
-                    return obj
+                    return obj to resp.etag
                 }
             }
         }
-        val listBody = httpGetJson("https://api.github.com/repos/$repo/releases?per_page=15").getOrThrow()
-        val array = JSONArray(listBody)
+        val listResp = httpGetJson(
+            "https://api.github.com/repos/$repo/releases?per_page=15",
+            ifNoneMatchEtag
+        ).getOrThrow()
+        if (listResp.code == 304) return null
+        val array = JSONArray(listResp.body)
         for (i in 0 until array.length()) {
             val candidate = array.optJSONObject(i) ?: continue
             if (candidate.optBoolean("draft", false)) continue
             if (!includePreReleases && candidate.optBoolean("prerelease", false)) continue
-            return candidate
+            return candidate to listResp.etag
         }
         throw IllegalStateException("No published GitHub releases found for $repo.")
     }
 
-    private fun httpGetJson(urlString: String): Result<String> {
+    private fun httpGetJson(urlString: String, ifNoneMatchEtag: String? = null): Result<HttpResponse> {
         return runCatching {
             val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -182,9 +248,16 @@ object AppUpdateManager {
                 readTimeout = 12_000
                 setRequestProperty("Accept", "application/vnd.github+json")
                 setRequestProperty("User-Agent", "ZRust-Updater")
+                if (!ifNoneMatchEtag.isNullOrBlank()) {
+                    setRequestProperty("If-None-Match", ifNoneMatchEtag)
+                }
             }
             try {
                 val code = conn.responseCode
+                val etag = conn.getHeaderField("ETag")
+                if (code == 304) {
+                    return@runCatching HttpResponse(304, "", etag)
+                }
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (code !in 200..299) {
@@ -197,7 +270,7 @@ object AppUpdateManager {
                     }
                     throw IllegalStateException(detail)
                 }
-                body
+                HttpResponse(code, body, etag)
             } finally {
                 conn.disconnect()
             }
@@ -380,7 +453,11 @@ object AppUpdateManager {
     private fun openFollowingHttpsRedirects(initialUrl: String): HttpURLConnection {
         var currentUrl = initialUrl
         repeat(6) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val parsedUrl = URL(currentUrl)
+            if (!parsedUrl.protocol.equals("https", ignoreCase = true)) {
+                throw IllegalStateException("Insecure redirect blocked (HTTPS required)")
+            }
+            val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
@@ -394,7 +471,7 @@ object AppUpdateManager {
                 if (location.isNullOrBlank()) {
                     throw IllegalStateException("Redirect location missing")
                 }
-                currentUrl = URL(URL(currentUrl), location).toString()
+                currentUrl = URL(parsedUrl, location).toString()
             } else if (code in 200..299) {
                 return conn
             } else {

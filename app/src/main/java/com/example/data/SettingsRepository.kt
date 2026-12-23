@@ -12,6 +12,7 @@ import com.example.model.CompressionLevel
 import com.example.model.CreateArchiveFormat
 import com.example.model.FtpProfile
 import com.example.model.SortField
+import com.example.security.FtpCredentialCipher
 import com.example.update.AppUpdateManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -30,10 +31,13 @@ data class ZRustPreferences(
     val pinnedFolders: List<String> = emptyList(),
     val ftpProfiles: List<FtpProfile> = emptyList(),
     val firstLaunchPermissionsPrompted: Boolean = false,
+    val showFloatingUpButton: Boolean = true,
     val autoCheckUpdates: Boolean = true,
     val includePreReleases: Boolean = false,
     val updateRepo: String = AppUpdateManager.DEFAULT_UPDATE_REPO,
-    val lastUpdateCheckMs: Long = 0L
+    val lastUpdateCheckMs: Long = 0L,
+    val skippedUpdateTag: String = "",
+    val updateEtag: String = ""
 )
 
 class SettingsRepository(private val context: Context) {
@@ -48,10 +52,13 @@ class SettingsRepository(private val context: Context) {
         val PINNED_FOLDERS = stringPreferencesKey("pinned_folders")
         val FTP_PROFILES = stringPreferencesKey("ftp_profiles")
         val FIRST_LAUNCH_PERMS_PROMPTED = booleanPreferencesKey("first_launch_perms_prompted")
+        val SHOW_FLOATING_UP_BUTTON = booleanPreferencesKey("show_floating_up_button")
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val INCLUDE_PRE_RELEASES = booleanPreferencesKey("include_pre_releases")
         val UPDATE_REPO = stringPreferencesKey("update_repo")
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
+        val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
+        val UPDATE_ETAG = stringPreferencesKey("update_etag")
     }
 
     val preferencesFlow: Flow<ZRustPreferences> = context.zrustDataStore.data.map { prefs ->
@@ -61,7 +68,10 @@ class SettingsRepository(private val context: Context) {
         } else {
             pinnedRaw.split('\n').filter { it.isNotBlank() }.distinct()
         }
-        val ftpProfiles = decodeFtpProfiles(prefs[Keys.FTP_PROFILES].orEmpty())
+        val ftpProfiles = decodeFtpProfiles(
+            raw = prefs[Keys.FTP_PROFILES].orEmpty(),
+            passwordDecryptor = FtpCredentialCipher::decrypt
+        )
         ZRustPreferences(
             fuseBypassEnabled = prefs[Keys.FUSE_BYPASS] ?: true,
             sortField = prefs[Keys.SORT_FIELD]?.let {
@@ -78,11 +88,14 @@ class SettingsRepository(private val context: Context) {
             pinnedFolders = pinned,
             ftpProfiles = ftpProfiles,
             firstLaunchPermissionsPrompted = prefs[Keys.FIRST_LAUNCH_PERMS_PROMPTED] ?: false,
+            showFloatingUpButton = prefs[Keys.SHOW_FLOATING_UP_BUTTON] ?: true,
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
             includePreReleases = prefs[Keys.INCLUDE_PRE_RELEASES] ?: false,
             updateRepo = prefs[Keys.UPDATE_REPO]?.takeIf { it.isNotBlank() }
                 ?: AppUpdateManager.DEFAULT_UPDATE_REPO,
-            lastUpdateCheckMs = prefs[Keys.LAST_UPDATE_CHECK_MS] ?: 0L
+            lastUpdateCheckMs = prefs[Keys.LAST_UPDATE_CHECK_MS] ?: 0L,
+            skippedUpdateTag = prefs[Keys.SKIPPED_UPDATE_TAG].orEmpty(),
+            updateEtag = prefs[Keys.UPDATE_ETAG].orEmpty()
         )
     }
 
@@ -96,6 +109,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setFuseBypass(enabled: Boolean) {
         context.zrustDataStore.edit { it[Keys.FUSE_BYPASS] = enabled }
+    }
+
+    suspend fun setShowFloatingUpButton(enabled: Boolean) {
+        context.zrustDataStore.edit { it[Keys.SHOW_FLOATING_UP_BUTTON] = enabled }
     }
 
     suspend fun setSort(field: SortField, ascending: Boolean) {
@@ -121,11 +138,22 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setUpdateRepo(repo: String) {
-        context.zrustDataStore.edit { it[Keys.UPDATE_REPO] = repo }
+        context.zrustDataStore.edit {
+            it[Keys.UPDATE_REPO] = repo
+            it[Keys.UPDATE_ETAG] = ""
+        }
     }
 
     suspend fun setLastUpdateCheckMs(timestampMs: Long) {
         context.zrustDataStore.edit { it[Keys.LAST_UPDATE_CHECK_MS] = timestampMs }
+    }
+
+    suspend fun setUpdateEtag(etag: String) {
+        context.zrustDataStore.edit { it[Keys.UPDATE_ETAG] = etag }
+    }
+
+    suspend fun setSkippedUpdateTag(tag: String) {
+        context.zrustDataStore.edit { it[Keys.SKIPPED_UPDATE_TAG] = tag }
     }
 
     suspend fun pinFolder(path: String) {
@@ -152,22 +180,33 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun saveFtpProfile(profile: FtpProfile) {
         context.zrustDataStore.edit { prefs ->
-            val list = decodeFtpProfiles(prefs[Keys.FTP_PROFILES].orEmpty()).toMutableList()
+            val list = decodeFtpProfiles(
+                raw = prefs[Keys.FTP_PROFILES].orEmpty(),
+                passwordDecryptor = FtpCredentialCipher::decrypt
+            ).toMutableList()
             val idx = list.indexOfFirst { it.id == profile.id }
             if (idx >= 0) {
                 list[idx] = profile
             } else {
                 list.add(profile)
             }
-            prefs[Keys.FTP_PROFILES] = encodeFtpProfiles(list)
+            prefs[Keys.FTP_PROFILES] = encodeFtpProfiles(
+                profiles = list,
+                passwordEncryptor = FtpCredentialCipher::encrypt
+            )
         }
     }
 
     suspend fun deleteFtpProfile(profileId: String) {
         context.zrustDataStore.edit { prefs ->
-            val updated = decodeFtpProfiles(prefs[Keys.FTP_PROFILES].orEmpty())
-                .filter { it.id != profileId }
-            prefs[Keys.FTP_PROFILES] = encodeFtpProfiles(updated)
+            val updated = decodeFtpProfiles(
+                raw = prefs[Keys.FTP_PROFILES].orEmpty(),
+                passwordDecryptor = FtpCredentialCipher::decrypt
+            ).filter { it.id != profileId }
+            prefs[Keys.FTP_PROFILES] = encodeFtpProfiles(
+                profiles = updated,
+                passwordEncryptor = FtpCredentialCipher::encrypt
+            )
         }
     }
 
@@ -178,37 +217,47 @@ class SettingsRepository(private val context: Context) {
         private fun b64Decode(s: String): String =
             String(Base64.getDecoder().decode(s), Charsets.UTF_8)
 
-        fun encodeFtpProfiles(profiles: List<FtpProfile>): String {
+        fun encodeFtpProfiles(
+            profiles: List<FtpProfile>,
+            passwordEncryptor: (String) -> String = Companion::b64Encode
+        ): String {
             return profiles.joinToString("\n") { p ->
+                val storedPass = if (p.password.isEmpty()) "" else passwordEncryptor(p.password)
                 listOf(
                     b64Encode(p.id),
                     b64Encode(p.label),
                     b64Encode(p.host),
                     p.port.toString(),
                     b64Encode(p.username),
-                    b64Encode(p.password),
+                    storedPass,
                     b64Encode(p.initialPath),
-                    p.passiveMode.toString()
+                    p.passiveMode.toString(),
+                    p.useFtps.toString()
                 ).joinToString("|")
             }
         }
 
-        fun decodeFtpProfiles(raw: String): List<FtpProfile> {
+        fun decodeFtpProfiles(
+            raw: String,
+            passwordDecryptor: (String) -> String = Companion::b64Decode
+        ): List<FtpProfile> {
             if (raw.isBlank()) return emptyList()
             return raw.split('\n').mapNotNull { line ->
                 if (line.isBlank()) return@mapNotNull null
                 val parts = line.split('|')
                 if (parts.size < 8) return@mapNotNull null
                 runCatching {
+                    val decodedPass = if (parts[5].isEmpty()) "" else passwordDecryptor(parts[5])
                     FtpProfile(
                         id = b64Decode(parts[0]),
                         label = b64Decode(parts[1]),
                         host = b64Decode(parts[2]),
                         port = parts[3].toIntOrNull()?.coerceIn(1, 65535) ?: 21,
                         username = b64Decode(parts[4]),
-                        password = b64Decode(parts[5]),
+                        password = decodedPass,
                         initialPath = b64Decode(parts[6]).ifBlank { "/" },
-                        passiveMode = parts[7].toBooleanStrictOrNull() ?: true
+                        passiveMode = parts[7].toBooleanStrictOrNull() ?: true,
+                        useFtps = parts.getOrNull(8)?.toBooleanStrictOrNull() ?: false
                     )
                 }.getOrNull()
             }

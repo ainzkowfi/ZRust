@@ -291,6 +291,30 @@ data class StorageEntry(
     val path: String
 )
 
+enum class FtpConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    RECONNECTING
+}
+
+enum class ConflictAction {
+    SKIP_IDENTICAL,
+    OVERWRITE,
+    OVERWRITE_OLDER,
+    AUTO_RENAME
+}
+
+data class FileConflictPrompt(
+    val fileName: String,
+    val sourceSize: Long,
+    val destSize: Long,
+    val sourceModMs: Long,
+    val destModMs: Long,
+    val sourceCrcHex: String? = null,
+    val destCrcHex: String? = null
+)
+
 data class FtpProfile(
     val id: String,
     val label: String,
@@ -299,7 +323,8 @@ data class FtpProfile(
     val username: String = "admin",
     val password: String = "",
     val initialPath: String = "/",
-    val passiveMode: Boolean = true
+    val passiveMode: Boolean = true,
+    val useFtps: Boolean = false
 )
 
 data class PanelState(
@@ -310,6 +335,7 @@ data class PanelState(
     val activeFtpProfile: FtpProfile? = null,
     val ftpCurrentPath: String = "/",
     val ftpNeedsLogin: Boolean = false,
+    val ftpConnectionState: FtpConnectionState = FtpConnectionState.DISCONNECTED,
     val ftpError: String? = null,
     val files: List<FileNode> = emptyList(),
     val selectedPaths: Set<String> = emptySet(),

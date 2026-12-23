@@ -1,21 +1,41 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# ProGuard / R8 keep rules for ZRust release builds.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep JNI bridge class and all native method signatures intact for libzrust_engine.so.
+-keep class com.example.nativebridge.NativeEngine {
+    public static ** INSTANCE;
+    native <methods>;
+    public <methods>;
+}
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep Shizuku AIDL stubs, UserService implementations, and reflection constructors.
+-keep class com.example.shizuku.** { *; }
+-keepclassmembers class com.example.shizuku.ZRustUserService {
+    public <init>();
+    public <init>(android.content.Context);
+    public *;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep Rikka Shizuku runtime API / Binder classes.
+-keep class rikka.shizuku.** { *; }
+-keep interface rikka.shizuku.** { *; }
+
+# Honor AndroidX @Keep annotations.
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep <methods>;
+    @androidx.annotation.Keep <init>(...);
+    @androidx.annotation.Keep <fields>;
+}
+
+# Preserve optional line numbers for crash triage.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# Suppress harmless warnings from optional JVM fallback codec references in commons-compress.
+-dontwarn org.apache.commons.compress.**
+-dontwarn org.tukaani.xz.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.brotli.dec.**

@@ -24,10 +24,13 @@ import com.example.installer.PackageInstallerHelper
 import com.example.model.ArchiveInfo
 import com.example.model.BatchRenamePreviewItem
 import com.example.model.CompressionLevel
+import com.example.model.ConflictAction
 import com.example.model.CreateArchiveFormat
 import com.example.model.EngineDiagnostics
 import com.example.model.FileChecksums
+import com.example.model.FileConflictPrompt
 import com.example.model.FileNode
+import com.example.model.FtpConnectionState
 import com.example.model.FtpProfile
 import com.example.model.OpStatus
 import com.example.model.OperationProgress
@@ -38,10 +41,12 @@ import com.example.model.SortField
 import com.example.model.StorageEntry
 import com.example.nativebridge.NativeEngine
 import com.example.shizuku.ShizukuManager
+import com.example.ui.TextViewerEncoding
 import com.example.ui.TextViewerState
 import com.example.update.AppReleaseInfo
 import com.example.update.AppUpdateManager
 import com.example.update.AppUpdateStatus
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -60,6 +65,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.nio.charset.Charset
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class ClipboardState(
@@ -135,6 +142,10 @@ data class ZRustUiState(
     val hasInstallUnknownAppsAccess: Boolean = false,
     val showFirstUsePermissionsDialog: Boolean = false,
     val appUpdateStatus: AppUpdateStatus = AppUpdateStatus.Idle,
+    val isProgressMinimized: Boolean = false,
+    val pendingConflictPrompt: FileConflictPrompt? = null,
+    val pendingUpdateDialogRelease: AppReleaseInfo? = null,
+    val pendingDisconnectFtpPanel: Pair<Int, FtpProfile>? = null,
     val errorOrStatusMessage: String? = null
 ) {
     val activePanel: PanelState
@@ -174,6 +185,13 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
     private var updateDownloadJob: Job? = null
     private val updateDownloadCancelled = AtomicBoolean(false)
     private var activeRemoteTextTarget: Triple<Int, FtpProfile, String>? = null
+    private var activeTextSourceFile: File? = null
+    private var activeTextIsArchiveEntry: Boolean = false
+    private var conflictDeferred: CompletableDeferred<Pair<ConflictAction, Boolean>>? = null
+    private var batchConflictAction: ConflictAction? = null
+    private val transferCancelled = AtomicBoolean(false)
+    private val activeFtpSessionIds = mutableSetOf<String>()
+    private val updateCooldownMs = 6L * 60L * 60L * 1000L
     private val pendingScrollKeyToRestore = arrayOfNulls<String>(2)
     private val pendingScrollResetOnEmptyKey = booleanArrayOf(false, false)
     private val pendingHighlightPath = arrayOfNulls<String>(2)
@@ -189,6 +207,21 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         pollingJob?.cancel()
+        val idsToClose = synchronized(activeFtpSessionIds) {
+            val copy = activeFtpSessionIds.toList()
+            activeFtpSessionIds.clear()
+            copy
+        }
+        val svc = shizukuManager.getService()
+        Thread({
+            idsToClose.forEach { sid ->
+                runCatching { svc?.ftpDisconnect(sid) }
+                if (NativeEngine.isLoaded) {
+                    runCatching { NativeEngine.nativeFtpDisconnect(sid) }
+                }
+            }
+            runCatching { FtpClientEngine.disconnectAll() }
+        }, "zrust-ftp-cleanup").start()
         shizukuManager.stop()
         super.onCleared()
     }
@@ -441,12 +474,66 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun duplicateFtpProfile(profile: FtpProfile) {
+        viewModelScope.launch {
+            val copy = profile.copy(
+                id = UUID.randomUUID().toString(),
+                label = "${profile.label} (Copy)"
+            )
+            settingsRepo.saveFtpProfile(copy)
+            showMessage("Duplicated FTP server as \"${copy.label}\"")
+        }
+    }
+
+    fun testFtpProfile(profile: FtpProfile) {
+        if (profile.useFtps) {
+            showMessage(FtpClientEngine.FTPS_UNSUPPORTED_ERROR)
+            return
+        }
+        viewModelScope.launch {
+            showMessage("Testing connection to ${profile.label}...")
+            val res = withContext(Dispatchers.IO) {
+                val sid = "test_${UUID.randomUUID()}"
+                val nativeOrIpc = if (shizukuManager.getService() != null || NativeEngine.isLoaded) {
+                    val out = ftpConnectSession(profile, sid)
+                    ftpDisconnectSession(sid)
+                    out
+                } else {
+                    null
+                }
+                if (nativeOrIpc != null) {
+                    if (nativeOrIpc == "OK") Result.success("Connected to ${profile.host}:${profile.port}")
+                    else Result.failure(IllegalStateException(nativeOrIpc.removePrefix("ERROR:").trim()))
+                } else {
+                    FtpClientEngine.testConnection(
+                        host = profile.host,
+                        port = profile.port,
+                        user = profile.username,
+                        pass = profile.password,
+                        initialPath = profile.initialPath,
+                        passiveMode = profile.passiveMode,
+                        useFtps = profile.useFtps
+                    )
+                }
+            }
+            res.onSuccess { msg ->
+                showMessage("OK: $msg")
+            }.onFailure { err ->
+                showMessage("Test failed: ${err.message ?: "Unable to connect"}")
+            }
+        }
+    }
+
     fun connectToFtpProfile(
         profile: FtpProfile,
         saveScrollIndex: Int? = null,
         saveScrollOffset: Int? = null,
         panelIndex: Int = _uiState.value.activePanelIndex
     ) {
+        if (profile.useFtps) {
+            showMessage(FtpClientEngine.FTPS_UNSUPPORTED_ERROR)
+            return
+        }
         val panel = _uiState.value.panels.getOrNull(panelIndex) ?: return
         if (saveScrollIndex != null && saveScrollOffset != null) {
             panelScrollPositions[panelIndex][locationKey(panel)] = saveScrollIndex to saveScrollOffset
@@ -462,6 +549,7 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                 activeFtpProfile = profile,
                 ftpCurrentPath = cleanInitial,
                 ftpNeedsLogin = false,
+                ftpConnectionState = FtpConnectionState.CONNECTING,
                 ftpError = null,
                 browsingArchivePath = null,
                 archiveSubPath = "",
@@ -469,10 +557,20 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         _uiState.update { it.copy(showShortcutsDrawer = false) }
-        reloadPanel(panelIndex)
+        reloadPanel(panelIndex, establishSession = true)
     }
 
     fun connectPanelWithCredentials(panelIndex: Int, updatedProfile: FtpProfile) {
+        if (updatedProfile.useFtps) {
+            updatePanel(panelIndex) {
+                it.copy(
+                    ftpNeedsLogin = true,
+                    ftpConnectionState = FtpConnectionState.DISCONNECTED,
+                    ftpError = FtpClientEngine.FTPS_UNSUPPORTED_ERROR
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             settingsRepo.saveFtpProfile(updatedProfile)
             val cleanPath = updatedProfile.initialPath.trim().ifEmpty { "/" }.let {
@@ -486,11 +584,12 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                     activeFtpProfile = updatedProfile,
                     ftpCurrentPath = cleanPath,
                     ftpNeedsLogin = false,
+                    ftpConnectionState = FtpConnectionState.CONNECTING,
                     ftpError = null,
                     selectedPaths = emptySet()
                 )
             }
-            reloadPanel(panelIndex)
+            reloadPanel(panelIndex, establishSession = true)
         }
     }
 
@@ -498,6 +597,7 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         updatePanel(panelIndex) {
             it.copy(
                 ftpNeedsLogin = true,
+                ftpConnectionState = FtpConnectionState.DISCONNECTED,
                 ftpError = null,
                 selectedPaths = emptySet()
             )
@@ -532,9 +632,33 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         reloadPanel(panelIndex)
     }
 
+    fun requestDisconnectFtpConfirmation(panelIndex: Int = _uiState.value.activePanelIndex) {
+        val panel = _uiState.value.panels.getOrNull(panelIndex) ?: return
+        val profile = panel.activeFtpProfile ?: return
+        _uiState.update { it.copy(pendingDisconnectFtpPanel = panelIndex to profile) }
+    }
+
+    fun dismissDisconnectFtp() {
+        _uiState.update { it.copy(pendingDisconnectFtpPanel = null) }
+    }
+
+    fun confirmDisconnectFtp() {
+        val pending = _uiState.value.pendingDisconnectFtpPanel ?: return
+        _uiState.update { it.copy(pendingDisconnectFtpPanel = null) }
+        disconnectFtp(pending.first)
+    }
+
     fun disconnectFtp(panelIndex: Int = _uiState.value.activePanelIndex) {
         val panel = _uiState.value.panels.getOrNull(panelIndex) ?: return
-        if (panel.activeFtpProfile == null) return
+        val profile = panel.activeFtpProfile ?: return
+        val otherPanelStillUsing = _uiState.value.panels.any {
+            it.panelIndex != panelIndex && it.activeFtpProfile?.id == profile.id
+        }
+        if (!otherPanelStillUsing) {
+            viewModelScope.launch(Dispatchers.IO) {
+                ftpDisconnectSession(profile.id)
+            }
+        }
         pendingScrollKeyToRestore[panelIndex] = panel.currentPath
         pendingScrollResetOnEmptyKey[panelIndex] = true
         pendingHighlightPath[panelIndex] = null
@@ -543,12 +667,17 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                 activeFtpProfile = null,
                 ftpCurrentPath = "/",
                 ftpNeedsLogin = false,
+                ftpConnectionState = FtpConnectionState.DISCONNECTED,
                 ftpError = null,
                 selectedPaths = emptySet()
             )
         }
         _uiState.update {
-            it.copy(pendingFileActionTarget = null, pendingFolderActionTarget = null)
+            it.copy(
+                pendingFileActionTarget = null,
+                pendingFolderActionTarget = null,
+                pendingDisconnectFtpPanel = null
+            )
         }
         reloadPanel(panelIndex)
     }
@@ -575,6 +704,22 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         }
         _uiState.update {
             it.copy(pendingArchiveActionTarget = null, pendingInstallerActionTarget = null)
+        }
+        reloadPanel(panelIndex)
+    }
+
+    fun navigateArchiveSubPath(
+        subPath: String,
+        panelIndex: Int = _uiState.value.activePanelIndex
+    ) {
+        val panel = _uiState.value.panels.getOrNull(panelIndex) ?: return
+        val arcPath = panel.browsingArchivePath ?: return
+        val cleanSub = subPath.trim('/')
+        pendingScrollKeyToRestore[panelIndex] = "arc://$arcPath/$cleanSub"
+        pendingScrollResetOnEmptyKey[panelIndex] = true
+        pendingHighlightPath[panelIndex] = null
+        updatePanel(panelIndex) {
+            it.copy(archiveSubPath = cleanSub, selectedPaths = emptySet())
         }
         reloadPanel(panelIndex)
     }
@@ -691,6 +836,8 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                 pendingHighlightPath[panelIndex] = null
                 updatePanel(panelIndex) { it.copy(archiveSubPath = node.path, selectedPaths = emptySet()) }
                 reloadPanel(panelIndex)
+            } else if (node.isTextDocument) {
+                openAsText(node, panelIndex)
             } else {
                 _uiState.update { it.copy(pendingFileActionTarget = node) }
             }
@@ -780,17 +927,32 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         reloadPanel(_uiState.value.activePanelIndex)
     }
 
-    fun reloadPanel(panelIndex: Int) {
+    fun reloadPanel(panelIndex: Int, establishSession: Boolean = false) {
         val panel = _uiState.value.panels.getOrNull(panelIndex) ?: return
         if (panel.isBrowsingFtp && panel.ftpNeedsLogin) {
-            updatePanel(panelIndex) { it.copy(isLoading = false) }
+            updatePanel(panelIndex) {
+                it.copy(isLoading = false, ftpConnectionState = FtpConnectionState.DISCONNECTED)
+            }
             return
         }
         val prefs = preferences.value
         val fuseBypass = prefs.fuseBypassEnabled && shizukuStatus.value == ShizukuStatus.ACTIVE_PRIVILEGED
 
         viewModelScope.launch {
-            updatePanel(panelIndex) { it.copy(isLoading = true, ftpError = null) }
+            updatePanel(panelIndex) {
+                val nextConnState = if (it.activeFtpProfile != null) {
+                    if (establishSession || it.ftpConnectionState == FtpConnectionState.DISCONNECTED) {
+                        FtpConnectionState.CONNECTING
+                    } else if (it.ftpConnectionState == FtpConnectionState.CONNECTED) {
+                        it.ftpConnectionState
+                    } else {
+                        FtpConnectionState.RECONNECTING
+                    }
+                } else {
+                    FtpConnectionState.DISCONNECTED
+                }
+                it.copy(isLoading = true, ftpError = null, ftpConnectionState = nextConnState)
+            }
             var ftpError: String? = null
             val result = withContext(Dispatchers.IO) {
                 val indexFile = resolveIndexFile(panelIndex)
@@ -798,12 +960,33 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                 val ftpProfile = panel.activeFtpProfile
                 val outPath = when {
                     ftpProfile != null -> {
-                        val ftpOut = ftpListRaw(ftpProfile, panel.ftpCurrentPath, indexFile)
-                        if (ftpOut.startsWith("ERROR:")) {
-                            ftpError = ftpOut.removePrefix("ERROR:").trim().ifEmpty { "FTP connection failed" }
+                        if (ftpProfile.useFtps) {
+                            ftpError = FtpClientEngine.FTPS_UNSUPPORTED_ERROR
                             null
                         } else {
-                            ftpOut
+                            if (establishSession) {
+                                val connOut = ftpConnectSession(ftpProfile, ftpProfile.id)
+                                if (connOut.startsWith("ERROR:")) {
+                                    ftpError = connOut.removePrefix("ERROR:").trim().ifEmpty { "FTP connection failed" }
+                                    null
+                                } else {
+                                    val ftpOut = ftpListRaw(ftpProfile, panel.ftpCurrentPath, indexFile)
+                                    if (ftpOut.startsWith("ERROR:")) {
+                                        ftpError = ftpOut.removePrefix("ERROR:").trim().ifEmpty { "FTP listing failed" }
+                                        null
+                                    } else {
+                                        ftpOut
+                                    }
+                                }
+                            } else {
+                                val ftpOut = ftpListRaw(ftpProfile, panel.ftpCurrentPath, indexFile)
+                                if (ftpOut.startsWith("ERROR:")) {
+                                    ftpError = ftpOut.removePrefix("ERROR:").trim().ifEmpty { "FTP connection failed" }
+                                    null
+                                } else {
+                                    ftpOut
+                                }
+                            }
                         }
                     }
                     panel.browsingArchivePath != null -> {
@@ -887,10 +1070,16 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
 
             updatePanel(panelIndex) {
                 val enterLogin = it.activeFtpProfile != null && ftpError != null
+                val nextConnState = when {
+                    it.activeFtpProfile == null -> FtpConnectionState.DISCONNECTED
+                    ftpError != null -> FtpConnectionState.DISCONNECTED
+                    else -> FtpConnectionState.CONNECTED
+                }
                 it.copy(
                     files = if (enterLogin) emptyList() else result.first,
                     isLoading = false,
                     ftpNeedsLogin = enterLogin,
+                    ftpConnectionState = nextConnState,
                     ftpError = ftpError,
                     lastIndexPath = result.second,
                     lastIndexSizeBytes = result.third,
@@ -1052,13 +1241,13 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 clipboard = ClipboardState(
                     paths = paths,
-                    isCut = if (ftpProfile != null) false else isCut,
+                    isCut = isCut,
                     sourceFtpProfile = ftpProfile,
                     sourceFtpDirFlags = dirFlags
                 ),
                 pendingFileActionTarget = null,
                 errorOrStatusMessage = when {
-                    ftpProfile != null -> "${paths.size} remote item(s) ready to download"
+                    ftpProfile != null -> "${paths.size} remote item(s) ready to ${if (isCut) "move" else "copy"}"
                     else -> "${paths.size} item(s) ready to ${if (isCut) "move" else "copy"}"
                 }
             )
@@ -1067,6 +1256,118 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelClipboard() {
         _uiState.update { it.copy(clipboard = null) }
+    }
+
+    fun minimizeOperationProgress() {
+        _uiState.update { it.copy(isProgressMinimized = true) }
+    }
+
+    fun expandOperationProgress() {
+        _uiState.update { it.copy(isProgressMinimized = false) }
+    }
+
+    fun resolveConflict(action: ConflictAction, applyToAll: Boolean) {
+        if (applyToAll) {
+            batchConflictAction = action
+        }
+        val d = conflictDeferred
+        conflictDeferred = null
+        _uiState.update { it.copy(pendingConflictPrompt = null) }
+        d?.complete(action to applyToAll)
+    }
+
+    fun cancelConflict() {
+        transferCancelled.set(true)
+        val d = conflictDeferred
+        conflictDeferred = null
+        _uiState.update { it.copy(pendingConflictPrompt = null) }
+        d?.cancel()
+    }
+
+    private suspend fun resolveConflictIfNeeded(
+        srcFile: File,
+        destFile: File
+    ): Pair<Boolean, File?> {
+        if (!destFile.exists()) return true to destFile
+        if (transferCancelled.get()) return false to null
+
+        val srcSize = srcFile.length()
+        val dstSize = destFile.length()
+        val srcMod = srcFile.lastModified()
+        val dstMod = destFile.lastModified()
+
+        var action = batchConflictAction
+        if (action == null) {
+            val (srcCrc, dstCrc) = if (srcSize == dstSize && srcSize > 0L) {
+                withContext(Dispatchers.IO) {
+                    val s = parseCrc32Hex(CoreArchiveEngine.computeChecksums(srcFile.absolutePath, false))
+                    val d = parseCrc32Hex(CoreArchiveEngine.computeChecksums(destFile.absolutePath, false))
+                    s to d
+                }
+            } else {
+                null to null
+            }
+
+            val deferred = CompletableDeferred<Pair<ConflictAction, Boolean>>()
+            conflictDeferred = deferred
+            _uiState.update {
+                it.copy(
+                    pendingConflictPrompt = FileConflictPrompt(
+                        fileName = destFile.name,
+                        sourceSize = srcSize,
+                        destSize = dstSize,
+                        sourceModMs = srcMod,
+                        destModMs = dstMod,
+                        sourceCrcHex = srcCrc,
+                        destCrcHex = dstCrc
+                    )
+                )
+            }
+            val decision = try {
+                deferred.await()
+            } catch (_: Throwable) {
+                return false to null
+            }
+            action = decision.first
+        }
+
+        return when (action) {
+            ConflictAction.OVERWRITE -> true to destFile
+            ConflictAction.OVERWRITE_OLDER -> {
+                if (srcMod > dstMod) true to destFile else true to null
+            }
+            ConflictAction.SKIP_IDENTICAL -> {
+                if (srcSize == dstSize) true to null else true to destFile
+            }
+            ConflictAction.AUTO_RENAME -> {
+                true to generateUniqueDestFile(destFile)
+            }
+        }
+    }
+
+    private fun parseCrc32Hex(checksumOut: String): String? {
+        if (checksumOut.isBlank() || checksumOut.startsWith("ERROR:")) return null
+        return checksumOut.split('|').firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun generateUniqueDestFile(target: File): File {
+        val parent = target.parentFile ?: return target
+        val base = target.nameWithoutExtension
+        val ext = target.extension
+        var counter = 1
+        while (counter < 10_000) {
+            val candidateName = if (ext.isEmpty()) "${base}_($counter)" else "${base}_($counter).$ext"
+            val candidate = File(parent, candidateName)
+            if (!candidate.exists()) return candidate
+            counter++
+        }
+        return File(parent, "${base}_${System.currentTimeMillis()}${if (ext.isEmpty()) "" else ".$ext"}")
+    }
+
+    private fun isSameFtpServer(a: FtpProfile, b: FtpProfile): Boolean {
+        return a.host.equals(b.host, ignoreCase = true) &&
+            a.port == b.port &&
+            a.username == b.username
     }
 
     fun pasteClipboardHere() {
@@ -1121,33 +1422,37 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                 detail = "Destination: $destDir",
                 fuseBypassed = fuseBypass
             ) {
-                val service = shizukuManager.getService()
-                val ok = if (service != null) {
-                    runCatching {
-                        service.copyOrMove(clip.paths.toTypedArray(), destDir, clip.isCut, fuseBypass)
-                    }.getOrElse {
-                        CoreArchiveEngine.copyOrMove(clip.paths.toTypedArray(), destDir, clip.isCut, fuseBypass)
-                    }
-                } else {
-                    CoreArchiveEngine.copyOrMove(clip.paths.toTypedArray(), destDir, clip.isCut, fuseBypass)
-                }
+                val ok = transferLocalPathsWithConflicts(clip.paths, destDir, clip.isCut, fuseBypass)
                 if (ok) {
                     _uiState.update { it.copy(clipboard = null) }
                 }
                 ok to if (ok) {
                     "${if (clip.isCut) "Moved" else "Copied"} ${clip.paths.size} item(s)"
                 } else {
-                    "Operation failed or cancelled"
+                    if (transferCancelled.get()) "Transfer cancelled" else "Operation failed or cancelled"
                 }
             }
             return
         }
 
-        showMessage("Cross-server FTP copy is not supported directly; download locally first")
+        // Case 4: FTP -> FTP (same server move or bounded cache relay)
+        if (srcFtp != null && destFtp != null) {
+            val destRemoteDir = destPanel.ftpCurrentPath
+            transferFtpToFtp(
+                srcProfile = srcFtp,
+                dstProfile = destFtp,
+                remotePaths = clip.paths,
+                dirFlags = clip.sourceFtpDirFlags,
+                remoteSizes = emptyMap(),
+                destRemoteDir = destRemoteDir,
+                isCut = clip.isCut,
+                clearClipboardOnSuccess = true
+            )
+        }
     }
 
     /**
-     * Cross-panel Copy/Move from active panel directly into the opposite panel's active directory.
+     * True dual-pane Copy/Move from active panel directly into the opposite panel's active directory.
      */
     fun copyOrMoveToOppositePanel(isCut: Boolean) {
         val state = _uiState.value
@@ -1156,39 +1461,396 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         val paths = srcPanel.selectedPaths.toList()
         if (paths.isEmpty()) return
 
-        if (dstPanel.browsingArchivePath != null || dstPanel.isBrowsingFtp) {
+        if (dstPanel.browsingArchivePath != null || (dstPanel.isBrowsingFtp && dstPanel.ftpNeedsLogin)) {
             stageClipboard(isCut, paths)
             return
         }
+
+        val srcArchive = srcPanel.browsingArchivePath
+        val srcFtp = if (srcPanel.isFtpConnected) srcPanel.activeFtpProfile else null
+        val dstFtp = if (dstPanel.isFtpConnected) dstPanel.activeFtpProfile else null
+        val byPath = srcPanel.files.associateBy { it.path }
+        val fuseBypass = isFuseBypassActive()
+
+        // 1. Archive -> Local/Shizuku or FTP (single-entry/prefix extract without unpacking whole archive)
+        if (srcArchive != null) {
+            updatePanel(srcPanel.panelIndex) { it.copy(selectedPaths = emptySet()) }
+            if (dstFtp != null) {
+                val destRemoteDir = dstPanel.ftpCurrentPath
+                launchTrackedOperation(
+                    title = "Extracting to ${dstFtp.label}",
+                    detail = "From ${File(srcArchive).name} → $destRemoteDir",
+                    fuseBypassed = fuseBypass
+                ) {
+                    val stageDir = File(appContext.cacheDir, "arc_ftp_relay_${System.nanoTime()}").apply { mkdirs() }
+                    try {
+                        var allOk = true
+                        for (entryPath in paths) {
+                            if (transferCancelled.get()) {
+                                allOk = false
+                                break
+                            }
+                            if (!extractArchiveEntrySingle(srcArchive, entryPath, stageDir.absolutePath, fuseBypass)) {
+                                allOk = false
+                            }
+                        }
+                        val children = stageDir.listFiles().orEmpty()
+                        if (allOk && children.isNotEmpty()) {
+                            for (child in children) {
+                                if (!uploadLocalTree(dstFtp, child, destRemoteDir, fuseBypass = false)) {
+                                    allOk = false
+                                }
+                            }
+                        } else if (children.isEmpty()) {
+                            allOk = false
+                        }
+                        allOk to if (allOk) "Extracted & uploaded ${paths.size} item(s) to ${dstFtp.label}" else "Archive to FTP transfer failed"
+                    } finally {
+                        stageDir.deleteRecursively()
+                    }
+                }
+            } else {
+                val destDir = dstPanel.currentPath
+                launchTrackedOperation(
+                    title = "Extracting to Panel ${dstPanel.panelIndex + 1}",
+                    detail = "Destination: $destDir",
+                    fuseBypassed = fuseBypass
+                ) {
+                    var allOk = true
+                    for (entryPath in paths) {
+                        if (transferCancelled.get()) {
+                            allOk = false
+                            break
+                        }
+                        if (!extractArchiveEntrySingle(srcArchive, entryPath, destDir, fuseBypass)) {
+                            allOk = false
+                        }
+                    }
+                    allOk to if (allOk) "Extracted ${paths.size} item(s) to ${dstPanel.tabFolderName}" else "Extraction failed"
+                }
+            }
+            return
+        }
+
+        // 2. FTP -> FTP (same server RNFR/RNTO move or bounded relay copy)
+        if (srcFtp != null && dstFtp != null) {
+            val dirFlags = paths.associateWith { byPath[it]?.isDirectory == true }
+            val sizes = paths.associateWith { byPath[it]?.sizeBytes ?: -1L }
+            updatePanel(srcPanel.panelIndex) { it.copy(selectedPaths = emptySet()) }
+            transferFtpToFtp(
+                srcProfile = srcFtp,
+                dstProfile = dstFtp,
+                remotePaths = paths,
+                dirFlags = dirFlags,
+                remoteSizes = sizes,
+                destRemoteDir = dstPanel.ftpCurrentPath,
+                isCut = isCut,
+                clearClipboardOnSuccess = false
+            )
+            return
+        }
+
+        // 3. FTP -> Local/Shizuku (Safe Move verifies local size matches remote before deleting remote)
+        if (srcFtp != null && dstFtp == null) {
+            val destDir = dstPanel.currentPath
+            updatePanel(srcPanel.panelIndex) { it.copy(selectedPaths = emptySet()) }
+            launchTrackedOperation(
+                title = if (isCut) "Moving from ${srcFtp.label}" else "Copying from ${srcFtp.label}",
+                detail = "To $destDir",
+                fuseBypassed = fuseBypass
+            ) {
+                var allOk = true
+                var verifiedMoves = 0
+                for (remotePath in paths) {
+                    if (transferCancelled.get()) {
+                        allOk = false
+                        break
+                    }
+                    val node = byPath[remotePath]
+                    val isDir = node?.isDirectory == true
+                    val ok = downloadRemoteTree(srcFtp, remotePath, isDir, destDir, fuseBypass)
+                    if (!ok) {
+                        allOk = false
+                    } else if (isCut) {
+                        val name = remotePath.trimEnd('/').substringAfterLast('/')
+                        val localDest = File(CoreArchiveEngine.resolveFusePath(File(destDir, name).absolutePath, fuseBypass))
+                        val sizeOk = if (isDir) {
+                            localDest.exists() && localDest.isDirectory
+                        } else {
+                            val expectedSize = node?.sizeBytes?.takeIf { it >= 0L }
+                                ?: ftpGetRemoteFileSize(srcFtp, remotePath)
+                            localDest.exists() && (expectedSize == null || localDest.length() == expectedSize)
+                        }
+                        if (sizeOk) {
+                            if (ftpDeleteSingle(srcFtp, remotePath, isDir)) {
+                                verifiedMoves++
+                            } else {
+                                allOk = false
+                            }
+                        } else {
+                            allOk = false
+                        }
+                    }
+                }
+                allOk to if (allOk) {
+                    if (isCut) "Moved $verifiedMoves item(s) to ${dstPanel.tabFolderName}"
+                    else "Downloaded ${paths.size} item(s) to ${dstPanel.tabFolderName}"
+                } else {
+                    if (isCut) "Move incomplete; unverified remote sources kept" else "Download failed or cancelled"
+                }
+            }
+            return
+        }
+
+        // 4. Local/Shizuku -> FTP (Safe Move verifies remote SIZE matches local before deleting source)
+        if (srcFtp == null && dstFtp != null) {
+            updatePanel(srcPanel.panelIndex) { it.copy(selectedPaths = emptySet()) }
+            uploadLocalPathsToFtp(
+                profile = dstFtp,
+                localPaths = paths,
+                remoteDestDir = dstPanel.ftpCurrentPath,
+                deleteOriginalsAfter = isCut,
+                clearClipboardOnSuccess = false
+            )
+            return
+        }
+
+        // 5. Local/Shizuku -> Local/Shizuku with conflict resolver
         val destDir = dstPanel.currentPath
         if (destDir == srcPanel.currentPath) {
             stageClipboard(isCut, paths)
             return
         }
-
-        val fuseBypass = isFuseBypassActive()
         updatePanel(srcPanel.panelIndex) { it.copy(selectedPaths = emptySet()) }
         launchTrackedOperation(
             title = if (isCut) "Moving to Panel ${dstPanel.panelIndex + 1}" else "Copying to Panel ${dstPanel.panelIndex + 1}",
             detail = "Destination: $destDir",
             fuseBypassed = fuseBypass
         ) {
-            val service = shizukuManager.getService()
-            val ok = if (service != null) {
-                runCatching {
-                    service.copyOrMove(paths.toTypedArray(), destDir, isCut, fuseBypass)
-                }.getOrElse {
-                    CoreArchiveEngine.copyOrMove(paths.toTypedArray(), destDir, isCut, fuseBypass)
-                }
-            } else {
-                CoreArchiveEngine.copyOrMove(paths.toTypedArray(), destDir, isCut, fuseBypass)
-            }
+            val ok = transferLocalPathsWithConflicts(paths, destDir, isCut, fuseBypass)
             ok to if (ok) {
                 "${if (isCut) "Moved" else "Copied"} ${paths.size} item(s) to ${dstPanel.tabFolderName}"
             } else {
-                "Operation failed or cancelled"
+                if (transferCancelled.get()) "Transfer cancelled" else "Operation failed or cancelled"
             }
         }
+    }
+
+    private suspend fun transferLocalPathsWithConflicts(
+        sourcePaths: List<String>,
+        destDir: String,
+        isCut: Boolean,
+        fuseBypass: Boolean
+    ): Boolean {
+        val service = shizukuManager.getService()
+        val destDirFile = File(destDir)
+        val canDirectAccess = !fuseBypass && destDirFile.exists() && destDirFile.canWrite() &&
+            sourcePaths.all { p -> File(p).let { it.exists() && it.canRead() } }
+
+        if (!canDirectAccess) {
+            return if (service != null) {
+                runCatching {
+                    service.copyOrMove(sourcePaths.toTypedArray(), destDir, isCut, fuseBypass)
+                }.getOrElse {
+                    CoreArchiveEngine.copyOrMove(sourcePaths.toTypedArray(), destDir, isCut, fuseBypass)
+                }
+            } else {
+                CoreArchiveEngine.copyOrMove(sourcePaths.toTypedArray(), destDir, isCut, fuseBypass)
+            }
+        }
+
+        var allOk = true
+        for (srcPath in sourcePaths) {
+            if (transferCancelled.get()) return false
+            val srcFile = File(srcPath)
+            val target = File(destDirFile, srcFile.name)
+            if (!copyOrMoveSingleLocal(srcFile, target, isCut)) {
+                allOk = false
+            }
+        }
+        return allOk
+    }
+
+    private suspend fun copyOrMoveSingleLocal(
+        src: File,
+        dest: File,
+        isCut: Boolean
+    ): Boolean {
+        if (transferCancelled.get()) return false
+        if (src.absolutePath == dest.absolutePath) return true
+        if (src.isDirectory) {
+            if (!dest.exists() && !dest.mkdirs()) return false
+            val children = src.listFiles().orEmpty()
+            var ok = true
+            for (child in children) {
+                if (!copyOrMoveSingleLocal(child, File(dest, child.name), isCut)) {
+                    ok = false
+                }
+            }
+            if (ok && isCut && src.listFiles().isNullOrEmpty()) {
+                src.delete()
+            }
+            return ok
+        }
+
+        val (proceed, resolvedDest) = resolveConflictIfNeeded(src, dest)
+        if (!proceed) return false
+        if (resolvedDest == null) return true // Skipped by conflict policy
+
+        return withContext(Dispatchers.IO) {
+            if (isCut && src.renameTo(resolvedDest)) {
+                return@withContext true
+            }
+            val copied = runCatching {
+                resolvedDest.parentFile?.mkdirs()
+                FileInputStream(src).use { inp ->
+                    FileOutputStream(resolvedDest).use { out ->
+                        inp.copyTo(out, 128 * 1024)
+                    }
+                }
+                resolvedDest.length() == src.length()
+            }.getOrDefault(false)
+            if (copied && isCut) {
+                src.delete()
+            }
+            copied
+        }
+    }
+
+    private fun transferFtpToFtp(
+        srcProfile: FtpProfile,
+        dstProfile: FtpProfile,
+        remotePaths: List<String>,
+        dirFlags: Map<String, Boolean>,
+        remoteSizes: Map<String, Long>,
+        destRemoteDir: String,
+        isCut: Boolean,
+        clearClipboardOnSuccess: Boolean
+    ) {
+        val sameServer = isSameFtpServer(srcProfile, dstProfile)
+        launchTrackedOperation(
+            title = if (isCut) "Moving ${srcProfile.label} → ${dstProfile.label}" else "Copying ${srcProfile.label} → ${dstProfile.label}",
+            detail = "To $destRemoteDir",
+            fuseBypassed = false
+        ) {
+            val relayDir = File(appContext.cacheDir, "ftp_relay_${System.nanoTime()}").apply { mkdirs() }
+            try {
+                var allOk = true
+                for (remotePath in remotePaths) {
+                    if (transferCancelled.get()) {
+                        allOk = false
+                        break
+                    }
+                    val isDir = dirFlags[remotePath] == true
+                    val name = remotePath.trimEnd('/').substringAfterLast('/').ifEmpty { "item" }
+                    val targetRemote = FtpClientEngine.joinRemotePath(destRemoteDir, name)
+
+                    if (sameServer && isCut) {
+                        if (!ftpRenameSingle(srcProfile, remotePath, targetRemote)) {
+                            allOk = false
+                        }
+                    } else {
+                        val expectedSize = remoteSizes[remotePath]?.takeIf { it >= 0L }
+                        val ok = relayRemoteTree(
+                            srcProfile = srcProfile,
+                            dstProfile = dstProfile,
+                            srcRemotePath = remotePath,
+                            isDir = isDir,
+                            dstRemoteParentDir = destRemoteDir,
+                            relayDir = relayDir,
+                            isCut = isCut,
+                            knownFileSize = expectedSize
+                        )
+                        if (!ok) allOk = false
+                    }
+                }
+                if (allOk && clearClipboardOnSuccess) {
+                    _uiState.update { it.copy(clipboard = null) }
+                }
+                allOk to if (allOk) {
+                    "${if (isCut) "Moved" else "Copied"} ${remotePaths.size} item(s) to ${dstProfile.label}"
+                } else {
+                    "FTP-to-FTP transfer failed or partially completed"
+                }
+            } finally {
+                relayDir.deleteRecursively()
+            }
+        }
+    }
+
+    private fun relayRemoteTree(
+        srcProfile: FtpProfile,
+        dstProfile: FtpProfile,
+        srcRemotePath: String,
+        isDir: Boolean,
+        dstRemoteParentDir: String,
+        relayDir: File,
+        isCut: Boolean,
+        knownFileSize: Long? = null
+    ): Boolean {
+        if (transferCancelled.get()) return false
+        val name = srcRemotePath.trimEnd('/').substringAfterLast('/').ifEmpty { "item" }
+        val dstRemotePath = FtpClientEngine.joinRemotePath(dstRemoteParentDir, name)
+        if (!isDir) {
+            val tempFile = File(relayDir, "relay_${System.nanoTime()}_${name.replace('/', '_')}")
+            return try {
+                val dlOk = ftpDownloadSingle(srcProfile, srcRemotePath, tempFile.absolutePath, false)
+                if (!dlOk || !tempFile.exists()) return false
+                val localSize = tempFile.length()
+                val ulOk = ftpUploadSingle(dstProfile, tempFile.absolutePath, dstRemotePath, false)
+                if (!ulOk) return false
+                if (isCut) {
+                    val dstSize = ftpGetRemoteFileSize(dstProfile, dstRemotePath)
+                    val expected = knownFileSize ?: localSize
+                    val verified = dstSize == null && localSize == expected || dstSize == localSize
+                    if (verified) {
+                        ftpDeleteSingle(srcProfile, srcRemotePath, false)
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            } finally {
+                tempFile.delete()
+            }
+        }
+
+        ftpMkdirSingle(dstProfile, dstRemotePath)
+        val scratchIdx = File(relayDir, "idx_${System.nanoTime()}.bin")
+        val listRes = ftpListRaw(srcProfile, srcRemotePath, scratchIdx)
+        if (listRes.startsWith("ERROR:")) {
+            scratchIdx.delete()
+            return false
+        }
+        val children = BinaryIndexCodec.readIndexMapped(File(listRes))
+        scratchIdx.delete()
+        var ok = true
+        for (child in children) {
+            if (!relayRemoteTree(srcProfile, dstProfile, child.path, child.isDirectory, dstRemotePath, relayDir, isCut, child.sizeBytes)) {
+                ok = false
+            }
+        }
+        if (ok && isCut) {
+            ftpDeleteSingle(srcProfile, srcRemotePath, true)
+        }
+        return ok
+    }
+
+    private fun extractArchiveEntrySingle(
+        archivePath: String,
+        entryPath: String,
+        destDir: String,
+        fuseBypass: Boolean
+    ): Boolean {
+        val service = shizukuManager.getService()
+        if (service != null) {
+            val ipcOk = runCatching {
+                service.extractArchiveEntryToFile(archivePath, entryPath, destDir, fuseBypass)
+            }.getOrNull()
+            if (ipcOk != null) return ipcOk
+        }
+        return CoreArchiveEngine.extractArchive(archivePath, destDir, fuseBypass, entryPath)
     }
 
     /**
@@ -1310,27 +1972,47 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             var allOk = true
             val succeededSources = ArrayList<String>()
+            val verifiedForDelete = ArrayList<String>()
             for (rawPath in localPaths) {
+                if (transferCancelled.get()) {
+                    allOk = false
+                    break
+                }
                 val resolved = File(CoreArchiveEngine.resolveFusePath(rawPath, fuseBypass))
                 val srcFile = if (resolved.exists()) resolved else File(rawPath)
                 if (uploadLocalTree(profile, srcFile, remoteDestDir, fuseBypass)) {
                     succeededSources.add(rawPath)
+                    if (deleteOriginalsAfter) {
+                        if (srcFile.isFile) {
+                            val remotePath = FtpClientEngine.joinRemotePath(remoteDestDir, srcFile.name)
+                            val remoteSize = ftpGetRemoteFileSize(profile, remotePath)
+                            if (remoteSize == null || remoteSize == srcFile.length()) {
+                                verifiedForDelete.add(rawPath)
+                            } else {
+                                allOk = false
+                            }
+                        } else {
+                            verifiedForDelete.add(rawPath)
+                        }
+                    }
                 } else {
                     allOk = false
                 }
             }
-            if (deleteOriginalsAfter && succeededSources.isNotEmpty()) {
+            if (deleteOriginalsAfter && verifiedForDelete.isNotEmpty()) {
                 shizukuManager.getService()?.let { svc ->
-                    runCatching { svc.deletePaths(succeededSources.toTypedArray(), fuseBypass) }
-                } ?: CoreArchiveEngine.deletePaths(succeededSources.toTypedArray(), fuseBypass)
+                    runCatching { svc.deletePaths(verifiedForDelete.toTypedArray(), fuseBypass) }
+                } ?: CoreArchiveEngine.deletePaths(verifiedForDelete.toTypedArray(), fuseBypass)
             }
             if (allOk && clearClipboardOnSuccess) {
                 _uiState.update { it.copy(clipboard = null) }
             }
             allOk to if (allOk) {
-                "Uploaded ${succeededSources.size} item(s) to $remoteDestDir"
+                if (deleteOriginalsAfter) "Moved ${succeededSources.size} item(s) to $remoteDestDir"
+                else "Uploaded ${succeededSources.size} item(s) to $remoteDestDir"
             } else {
-                "Upload failed or partially completed"
+                if (deleteOriginalsAfter) "Move incomplete; unverified local sources kept"
+                else "Upload failed or partially completed"
             }
         }
     }
@@ -1584,6 +2266,7 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         val fuseBypass = isFuseBypassActive()
         val panel = _uiState.value.panels.getOrNull(panelIndex) ?: return
         val ftpProfile = panel.activeFtpProfile
+        val archivePath = panel.browsingArchivePath
         _uiState.update {
             it.copy(
                 pendingFileActionTarget = null,
@@ -1593,23 +2276,52 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         updatePanel(panelIndex) { it.copy(isLoading = true) }
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) {
-                if (ftpProfile != null) {
-                    val stageDir = File(appContext.cacheDir, "ftp_text_stage").apply { mkdirs() }
-                    val staged = File(stageDir, node.name)
-                    if (staged.exists()) staged.delete()
-                    val downloaded = ftpDownloadSingle(ftpProfile, node.path, staged.absolutePath, false)
-                    if (downloaded && staged.exists()) {
-                        activeRemoteTextTarget = Triple(panelIndex, ftpProfile, node.path)
-                        readTextFromFile(
-                            file = staged,
-                            displayPath = node.path,
-                            displayName = node.name,
-                            remoteLabel = "FTP • ${ftpProfile.label}"
-                        )
-                    } else null
-                } else {
-                    activeRemoteTextTarget = null
-                    readTextLowMemory(node, fuseBypass)
+                when {
+                    ftpProfile != null -> {
+                        val stageDir = File(appContext.cacheDir, "ftp_text_stage").apply { mkdirs() }
+                        val staged = File(stageDir, node.name)
+                        if (staged.exists()) staged.delete()
+                        val downloaded = ftpDownloadSingle(ftpProfile, node.path, staged.absolutePath, false)
+                        if (downloaded && staged.exists()) {
+                            activeRemoteTextTarget = Triple(panelIndex, ftpProfile, node.path)
+                            activeTextSourceFile = staged
+                            activeTextIsArchiveEntry = false
+                            readTextFromFile(
+                                file = staged,
+                                displayPath = node.path,
+                                displayName = node.name,
+                                remoteLabel = "FTP • ${ftpProfile.label}"
+                            )
+                        } else null
+                    }
+                    archivePath != null -> {
+                        val stageDir = File(appContext.cacheDir, "arc_text_stage").apply {
+                            if (exists()) deleteRecursively()
+                            mkdirs()
+                        }
+                        val ok = extractArchiveEntrySingle(archivePath, node.path, stageDir.absolutePath, fuseBypass)
+                        val extracted = if (ok) {
+                            File(stageDir, node.path).takeIf { it.exists() && it.isFile }
+                                ?: stageDir.walkTopDown().firstOrNull { it.isFile && it.name == node.name }
+                        } else null
+                        if (extracted != null) {
+                            activeRemoteTextTarget = null
+                            activeTextSourceFile = extracted
+                            activeTextIsArchiveEntry = true
+                            readTextFromFile(
+                                file = extracted,
+                                displayPath = node.path,
+                                displayName = node.name,
+                                remoteLabel = "ARCHIVE • ${File(archivePath).name}",
+                                forceReadOnly = true
+                            )
+                        } else null
+                    }
+                    else -> {
+                        activeRemoteTextTarget = null
+                        activeTextIsArchiveEntry = false
+                        readTextLowMemory(node, fuseBypass)
+                    }
                 }
             }
             updatePanel(panelIndex) { it.copy(isLoading = false) }
@@ -1622,17 +2334,50 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun reloadTextViewerEncoding(encoding: TextViewerEncoding) {
+        val current = _uiState.value.textViewerState ?: return
+        val sourceFile = activeTextSourceFile
+            ?: current.stagedFilePath?.let { File(it) }
+            ?: File(current.filePath)
+        if (!sourceFile.exists() || !sourceFile.isFile) {
+            showMessage("Source file unavailable for encoding reload")
+            return
+        }
+        viewModelScope.launch {
+            val reloaded = withContext(Dispatchers.IO) {
+                readTextFromFile(
+                    file = sourceFile,
+                    displayPath = current.filePath,
+                    displayName = current.fileName,
+                    remoteLabel = current.remoteLabel,
+                    encoding = encoding,
+                    forceReadOnly = activeTextIsArchiveEntry || !current.editable
+                )
+            }
+            if (reloaded != null) {
+                _uiState.update { it.copy(textViewerState = reloaded) }
+            } else {
+                showMessage("Failed to decode as ${encoding.label}")
+            }
+        }
+    }
+
     fun saveTextViewerContent(newText: String) {
         val current = _uiState.value.textViewerState ?: return
+        if (activeTextIsArchiveEntry || !current.editable) {
+            showMessage("Read-only preview")
+            return
+        }
         val fuseBypass = isFuseBypassActive()
         val remoteTarget = activeRemoteTextTarget
+        val charset = runCatching { Charset.forName(current.encoding.charsetName) }.getOrDefault(Charsets.UTF_8)
         viewModelScope.launch {
             if (remoteTarget != null) {
                 val (panelIdx, profile, remotePath) = remoteTarget
                 val ok = withContext(Dispatchers.IO) {
                     val stageDir = File(appContext.cacheDir, "ftp_text_stage").apply { mkdirs() }
                     val staged = File(stageDir, current.fileName)
-                    runCatching { staged.writeText(newText, Charsets.UTF_8) }.isSuccess &&
+                    runCatching { staged.writeText(newText, charset) }.isSuccess &&
                         ftpUploadSingle(profile, staged.absolutePath, remotePath, false)
                 }
                 if (ok) {
@@ -1672,6 +2417,8 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeTextViewer() {
         activeRemoteTextTarget = null
+        activeTextSourceFile = null
+        activeTextIsArchiveEntry = false
         _uiState.update { it.copy(textViewerState = null) }
     }
 
@@ -1955,6 +2702,10 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelActiveOperation() {
+        transferCancelled.set(true)
+        conflictDeferred?.cancel()
+        conflictDeferred = null
+        _uiState.update { it.copy(pendingConflictPrompt = null) }
         viewModelScope.launch(Dispatchers.IO) {
             shizukuManager.getService()?.let { runCatching { it.cancelOperation() } }
             CoreArchiveEngine.cancelOperation()
@@ -2008,6 +2759,55 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearMessage() = _uiState.update { it.copy(errorOrStatusMessage = null) }
     fun showMessage(msg: String) = _uiState.update { it.copy(errorOrStatusMessage = msg) }
+
+    private fun ftpConnectSession(profile: FtpProfile, sessionId: String): String {
+        if (profile.useFtps) return "ERROR:${FtpClientEngine.FTPS_UNSUPPORTED_ERROR}"
+        val service = shizukuManager.getService()
+        val out = when {
+            service != null -> runCatching {
+                service.ftpConnect(sessionId, profile.host, profile.port, profile.username, profile.password, profile.passiveMode)
+            }.getOrNull()
+            NativeEngine.isLoaded -> runCatching {
+                NativeEngine.nativeFtpConnect(sessionId, profile.host, profile.port, profile.username, profile.password, profile.passiveMode)
+            }.getOrNull()
+            else -> null
+        } ?: FtpClientEngine.connectSession(
+            sessionId = sessionId,
+            host = profile.host,
+            port = profile.port,
+            user = profile.username,
+            pass = profile.password,
+            passiveMode = profile.passiveMode,
+            useFtps = profile.useFtps
+        )
+        if (out == "OK") {
+            synchronized(activeFtpSessionIds) { activeFtpSessionIds.add(sessionId) }
+        }
+        return out
+    }
+
+    private fun ftpDisconnectSession(sessionId: String): Boolean {
+        synchronized(activeFtpSessionIds) { activeFtpSessionIds.remove(sessionId) }
+        val service = shizukuManager.getService()
+        if (service != null) {
+            runCatching { return service.ftpDisconnect(sessionId) }
+        }
+        if (NativeEngine.isLoaded) {
+            runCatching { return NativeEngine.nativeFtpDisconnect(sessionId) }
+        }
+        return FtpClientEngine.disconnectSession(sessionId)
+    }
+
+    private fun ftpGetRemoteFileSize(profile: FtpProfile, remotePath: String): Long? {
+        return FtpClientEngine.getRemoteFileSize(
+            host = profile.host,
+            port = profile.port,
+            user = profile.username,
+            pass = profile.password,
+            remotePath = remotePath,
+            passiveMode = profile.passiveMode
+        )
+    }
 
     private fun ftpListRaw(profile: FtpProfile, remotePath: String, indexFile: File): String {
         val service = shizukuManager.getService()
@@ -2309,14 +3109,18 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         file: File,
         displayPath: String,
         displayName: String,
-        remoteLabel: String?
+        remoteLabel: String?,
+        encoding: TextViewerEncoding = TextViewerEncoding.UTF_8,
+        forceReadOnly: Boolean = false
     ): TextViewerState? {
         return runCatching {
+            activeTextSourceFile = file
+            val charset = runCatching { Charset.forName(encoding.charsetName) }.getOrDefault(Charsets.UTF_8)
             val maxBytes = 2 * 1024 * 1024
             var bytesRead = 0
             var truncated = false
             val lines = ArrayList<String>(256)
-            BufferedReader(InputStreamReader(FileInputStream(file), Charsets.UTF_8), 32 * 1024).use { br ->
+            BufferedReader(InputStreamReader(FileInputStream(file), charset), 32 * 1024).use { br ->
                 var line: String? = br.readLine()
                 while (line != null) {
                     bytesRead += line.length + 1
@@ -2334,8 +3138,10 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                 fileName = displayName,
                 lines = lines,
                 truncated = truncated,
-                editable = !truncated && file.length() <= 1024 * 1024,
-                remoteLabel = remoteLabel
+                editable = !forceReadOnly && !truncated && file.length() <= 1024 * 1024,
+                remoteLabel = remoteLabel,
+                encoding = encoding,
+                stagedFilePath = file.absolutePath
             )
         }.getOrNull()
     }
@@ -2348,10 +3154,16 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         activeOpJob?.cancel()
         pollingJob?.cancel()
+        transferCancelled.set(false)
+        batchConflictAction = null
+        conflictDeferred?.cancel()
+        conflictDeferred = null
 
         val startTimeNs = System.nanoTime()
         _uiState.update {
             it.copy(
+                isProgressMinimized = false,
+                pendingConflictPrompt = null,
                 operationProgress = OperationProgress(
                     title = title,
                     detail = detail,
@@ -2416,9 +3228,13 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
         activeOpJob = viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { block() }
             pollingJob?.cancel()
+            conflictDeferred?.cancel()
+            conflictDeferred = null
             _uiState.update {
                 it.copy(
                     operationProgress = null,
+                    isProgressMinimized = false,
+                    pendingConflictPrompt = null,
                     errorOrStatusMessage = result.second
                 )
             }
@@ -2477,7 +3293,10 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
             delay(1800)
             val prefs = runCatching { settingsRepo.preferencesFlow.first() }.getOrNull() ?: return@launch
             if (prefs.autoCheckUpdates) {
-                checkForAppUpdate(manual = false)
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - prefs.lastUpdateCheckMs >= updateCooldownMs) {
+                    checkForAppUpdate(manual = false)
+                }
             }
         }
     }
@@ -2491,45 +3310,72 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
             }
             val prefs = runCatching { settingsRepo.preferencesFlow.first() }.getOrDefault(preferences.value)
             val result = withContext(Dispatchers.IO) {
-                AppUpdateManager.checkLatestRelease(
+                AppUpdateManager.checkLatestReleaseWithEtag(
                     repoSlug = prefs.updateRepo,
                     currentVersionName = BuildConfig.VERSION_NAME,
-                    includePreReleases = prefs.includePreReleases
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    includePreReleases = prefs.includePreReleases,
+                    ifNoneMatchEtag = if (manual) null else prefs.updateEtag.ifBlank { null }
                 )
             }
             val nowMs = System.currentTimeMillis()
-            result.onSuccess { (release, updateAvailable) ->
+            result.onSuccess { checkResult ->
                 settingsRepo.setLastUpdateCheckMs(nowMs)
-                if (updateAvailable) {
-                    val alreadyDownloaded = withContext(Dispatchers.IO) {
-                        AppUpdateManager.findAlreadyDownloadedApk(appContext, release)
+                when (checkResult) {
+                    AppUpdateManager.CheckResult.NotModified -> {
+                        if (manual) {
+                            _uiState.update {
+                                it.copy(
+                                    appUpdateStatus = AppUpdateStatus.UpToDate(
+                                        currentVersion = BuildConfig.VERSION_NAME,
+                                        latestVersion = BuildConfig.VERSION_NAME,
+                                        checkedAtMs = nowMs
+                                    )
+                                )
+                            }
+                        }
                     }
-                    val nextStatus = if (alreadyDownloaded != null) {
-                        AppUpdateStatus.Downloaded(release, alreadyDownloaded.first, alreadyDownloaded.second)
-                    } else {
-                        AppUpdateStatus.UpdateAvailable(
-                            currentVersion = BuildConfig.VERSION_NAME,
-                            release = release,
-                            checkedAtMs = nowMs
-                        )
-                    }
-                    _uiState.update {
-                        it.copy(
-                            appUpdateStatus = nextStatus,
-                            errorOrStatusMessage = if (!manual) "Update available: ${release.tagName}" else it.errorOrStatusMessage
-                        )
-                    }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            appUpdateStatus = AppUpdateStatus.UpToDate(
-                                currentVersion = BuildConfig.VERSION_NAME,
-                                latestVersion = release.tagName,
-                                checkedAtMs = nowMs,
-                                releaseNotes = release.body,
-                                htmlUrl = release.htmlUrl
-                            )
-                        )
+                    is AppUpdateManager.CheckResult.Checked -> {
+                        val release = checkResult.release
+                        val updateAvailable = checkResult.updateAvailable
+                        checkResult.etag?.let { settingsRepo.setUpdateEtag(it) }
+                        if (updateAvailable) {
+                            if (!manual && release.tagName == prefs.skippedUpdateTag) {
+                                return@onSuccess
+                            }
+                            val alreadyDownloaded = withContext(Dispatchers.IO) {
+                                AppUpdateManager.findAlreadyDownloadedApk(appContext, release)
+                            }
+                            val nextStatus = if (alreadyDownloaded != null) {
+                                AppUpdateStatus.Downloaded(release, alreadyDownloaded.first, alreadyDownloaded.second)
+                            } else {
+                                AppUpdateStatus.UpdateAvailable(
+                                    currentVersion = BuildConfig.VERSION_NAME,
+                                    release = release,
+                                    checkedAtMs = nowMs
+                                )
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    appUpdateStatus = nextStatus,
+                                    pendingUpdateDialogRelease = if (!manual) release else it.pendingUpdateDialogRelease,
+                                    errorOrStatusMessage = if (!manual) "Update available: ${release.tagName}" else it.errorOrStatusMessage
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    appUpdateStatus = AppUpdateStatus.UpToDate(
+                                        currentVersion = BuildConfig.VERSION_NAME,
+                                        latestVersion = release.tagName,
+                                        checkedAtMs = nowMs,
+                                        releaseNotes = release.body,
+                                        htmlUrl = release.htmlUrl
+                                    ),
+                                    pendingUpdateDialogRelease = null
+                                )
+                            }
+                        }
                     }
                 }
             }.onFailure { err ->
@@ -2543,6 +3389,28 @@ class ZRustViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { it.copy(pendingUpdateDialogRelease = null) }
+    }
+
+    fun skipUpdateVersion(tagName: String) {
+        viewModelScope.launch {
+            settingsRepo.setSkippedUpdateTag(tagName)
+            _uiState.update {
+                it.copy(
+                    pendingUpdateDialogRelease = null,
+                    errorOrStatusMessage = "Skipped version $tagName"
+                )
+            }
+        }
+    }
+
+    fun toggleFloatingUpButton() {
+        viewModelScope.launch {
+            settingsRepo.setShowFloatingUpButton(!preferences.value.showFloatingUpButton)
         }
     }
 

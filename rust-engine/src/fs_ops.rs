@@ -1,7 +1,8 @@
 use crate::index_bin::{write_binary_index, IndexEntry};
 use crate::progress::GLOBAL_PROGRESS;
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -10,6 +11,9 @@ const ARCHIVE_EXTENSIONS: &[&str] = &[
     "zip", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "rar", "iso", "cab",
     "apk", "xapk", "apks", "apkm",
 ];
+
+const ZERO_COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const FALLBACK_BUF_BYTES: usize = 256 * 1024;
 
 pub fn is_archive_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -41,7 +45,9 @@ pub fn list_directory_to_bin(dir_path: &str, out_path: &str, show_hidden: bool) 
             .unwrap_or(0);
         let permissions_mask = meta.as_ref().map(|m| m.mode() & 0o777).unwrap_or(0);
         let child_count = if is_dir {
-            fs::read_dir(entry.path()).map(|rd| rd.count() as u32).unwrap_or(0)
+            fs::read_dir(entry.path())
+                .map(|rd| rd.count() as u32)
+                .unwrap_or(0)
         } else {
             0
         };
@@ -61,29 +67,179 @@ pub fn list_directory_to_bin(dir_path: &str, out_path: &str, show_hidden: bool) 
     write_binary_index(out_path, &entries)
 }
 
-/// Portable high-throughput chunked file copy compatible with all Android NDK API levels,
-/// updating lock-free atomic progress and honoring mid-transfer cancellation.
-pub fn kernel_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
-    let mut src_file = File::open(src)?;
-    let mut dst_file = File::create(dst)?;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn should_fallback_zero_copy(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOSYS
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::EOPNOTSUPP
+                | libc::ESPIPE
+                | libc::EPERM
+                | libc::EACCES
+                | libc::EBADF
+        )
+    )
+}
 
-    let mut copied: u64 = 0;
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn try_copy_file_range(
+    src: &mut File,
+    dst: &mut File,
+    file_len: u64,
+    copied: &mut u64,
+) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    let in_fd = src.as_raw_fd();
+    let out_fd = dst.as_raw_fd();
+    while *copied < file_len {
         if GLOBAL_PROGRESS.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
         }
-        let n = src_file.read(&mut buf)?;
-        if n == 0 {
+        let remaining = (file_len - *copied).min(ZERO_COPY_CHUNK_BYTES as u64) as libc::size_t;
+        // Raw syscall avoids hard-linking against Bionic API 34+ copy_file_range symbol.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_copy_file_range,
+                in_fd,
+                std::ptr::null_mut::<libc::loff_t>(),
+                out_fd,
+                std::ptr::null_mut::<libc::loff_t>(),
+                remaining,
+                0usize,
+            )
+        };
+        if n > 0 {
+            let chunk = n as u64;
+            *copied += chunk;
+            GLOBAL_PROGRESS.add_bytes(chunk);
+        } else if n == 0 {
             break;
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if should_fallback_zero_copy(&err) {
+                return Ok(false);
+            }
+            return Err(err);
         }
-        dst_file.write_all(&buf[..n])?;
-        let chunk = n as u64;
-        copied += chunk;
-        GLOBAL_PROGRESS.add_bytes(chunk);
     }
-    dst_file.flush()?;
-    Ok(copied)
+    Ok(true)
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn try_sendfile(
+    src: &mut File,
+    dst: &mut File,
+    file_len: u64,
+    copied: &mut u64,
+) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    // On 32-bit targets (armeabi-v7a), libc::off_t is 32-bit signed; skip sendfile >= 2 GiB.
+    if i64::try_from(file_len).is_err() {
+        return Ok(false);
+    }
+    #[cfg(target_pointer_width = "32")]
+    if file_len > i32::MAX as u64 {
+        return Ok(false);
+    }
+
+    let in_fd = src.as_raw_fd();
+    let out_fd = dst.as_raw_fd();
+    let mut off = *copied as libc::off_t;
+    while *copied < file_len {
+        if GLOBAL_PROGRESS.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        let remaining = (file_len - *copied).min(ZERO_COPY_CHUNK_BYTES as u64) as libc::size_t;
+        // Parameter order for sendfile(2): out_fd FIRST, in_fd SECOND.
+        let n = unsafe { libc::sendfile(out_fd, in_fd, &mut off, remaining) };
+        if n > 0 {
+            let chunk = n as u64;
+            *copied += chunk;
+            GLOBAL_PROGRESS.add_bytes(chunk);
+        } else if n == 0 {
+            break;
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if should_fallback_zero_copy(&err) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    }
+    Ok(true)
+}
+
+/// Tiered zero-copy file copy on Android/Linux:
+/// 1. `SYS_copy_file_range` syscall in 8 MiB chunks (kernel-space, works on API 24+ kernels >= 4.5)
+/// 2. `sendfile` in 8 MiB chunks (guarded against 32-bit `off_t` overflow on `armeabi-v7a`)
+/// 3. 256 KiB userspace `read`/`write` fallback for FUSE / cross-FS / older kernels.
+///
+/// Updates lock-free progress and honors mid-transfer cancellation across all tiers.
+pub fn kernel_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    let mut src_file = File::open(src)?;
+    let file_len = src_file.metadata()?.len();
+    let mut dst_file = File::create(dst)?;
+
+    if file_len == 0 {
+        return Ok(0);
+    }
+
+    let mut copied: u64 = 0;
+    let copy_res: io::Result<u64> = (|| {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            if try_copy_file_range(&mut src_file, &mut dst_file, file_len, &mut copied)? {
+                dst_file.flush()?;
+                return Ok(copied);
+            }
+            if copied > 0 {
+                src_file.seek(SeekFrom::Start(copied))?;
+                dst_file.seek(SeekFrom::Start(copied))?;
+            }
+            if try_sendfile(&mut src_file, &mut dst_file, file_len, &mut copied)? {
+                dst_file.flush()?;
+                return Ok(copied);
+            }
+            if copied > 0 {
+                src_file.seek(SeekFrom::Start(copied))?;
+                dst_file.seek(SeekFrom::Start(copied))?;
+            }
+        }
+
+        let mut buf = vec![0u8; FALLBACK_BUF_BYTES];
+        loop {
+            if GLOBAL_PROGRESS.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            }
+            let n = src_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst_file.write_all(&buf[..n])?;
+            let chunk = n as u64;
+            copied += chunk;
+            GLOBAL_PROGRESS.add_bytes(chunk);
+        }
+        dst_file.flush()?;
+        Ok(copied)
+    })();
+
+    if copy_res.is_err() {
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+    }
+    copy_res
 }
 
 pub fn copy_or_move_recursive(sources: &[String], dest_dir: &str, is_move: bool) -> io::Result<()> {
@@ -117,12 +273,19 @@ pub fn copy_or_move_recursive(sources: &[String], dest_dir: &str, is_move: bool)
             continue;
         }
 
-        copy_tree(src, &target)?;
+        if let Err(err) = copy_tree(src, &target) {
+            GLOBAL_PROGRESS.finish(false);
+            return Err(err);
+        }
         if is_move {
-            if src.is_dir() {
-                fs::remove_dir_all(src)?;
+            let rm_res = if src.is_dir() {
+                fs::remove_dir_all(src)
             } else {
-                fs::remove_file(src)?;
+                fs::remove_file(src)
+            };
+            if let Err(err) = rm_res {
+                GLOBAL_PROGRESS.finish(false);
+                return Err(err);
             }
         }
     }
@@ -166,17 +329,29 @@ fn accumulate_stats(path: &Path, bytes: &mut u64, files: &mut u64) {
 }
 
 /// Performs two-phase atomic batch rename so overlapping target names (e.g. a->b, b->c)
-/// never clobber one another. Returns number of successfully renamed entries.
+/// never clobber one another, rolling back cleanly on partial failure.
+/// Returns the number of successfully renamed entries.
 pub fn batch_rename(old_paths: &[String], new_paths: &[String]) -> usize {
     if old_paths.len() != new_paths.len() || old_paths.is_empty() {
         return 0;
     }
 
     let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(old_paths.len());
+    let mut seen_targets: HashSet<&str> = HashSet::with_capacity(old_paths.len());
+    let source_set: HashSet<&str> = old_paths.iter().map(|s| s.as_str()).collect();
+
     for (o, n) in old_paths.iter().zip(new_paths.iter()) {
-        if o != n && Path::new(o).exists() {
-            pairs.push((o.as_str(), n.as_str()));
+        if o == n || !Path::new(o).exists() {
+            continue;
         }
+        // Reject duplicate destinations or targets occupied by non-participating files.
+        if !seen_targets.insert(n.as_str()) {
+            return 0;
+        }
+        if Path::new(n).exists() && !source_set.contains(n.as_str()) {
+            return 0;
+        }
+        pairs.push((o.as_str(), n.as_str()));
     }
     if pairs.is_empty() {
         return 0;
@@ -187,24 +362,50 @@ pub fn batch_rename(old_paths: &[String], new_paths: &[String]) -> usize {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
 
-    let mut staged: Vec<(String, &str)> = Vec::with_capacity(pairs.len());
+    // Phase 1: Stage every source under a unique temporary name.
+    let mut staged: Vec<(&str, String, &str)> = Vec::with_capacity(pairs.len());
     for (idx, (old_p, new_p)) in pairs.iter().enumerate() {
         let tmp_p = format!("{}.zrust_tmp_{}_{}", old_p, nonce, idx);
         if fs::rename(old_p, &tmp_p).is_ok() {
-            staged.push((tmp_p, *new_p));
+            staged.push((*old_p, tmp_p, *new_p));
+        } else {
+            // Roll back already staged entries before returning.
+            for (orig_p, prev_tmp, _) in staged.into_iter().rev() {
+                let _ = fs::rename(&prev_tmp, orig_p);
+            }
+            return 0;
         }
     }
 
-    let mut renamed_count = 0usize;
-    for (tmp_p, final_p) in staged {
-        if !Path::new(final_p).exists() && fs::rename(&tmp_p, final_p).is_ok() {
-            renamed_count += 1;
+    // Phase 2: Move staged entries into final targets; roll back on any failure.
+    let mut committed: Vec<(&str, &str)> = Vec::with_capacity(staged.len());
+    let mut failure_at: Option<usize> = None;
+    for (idx, (orig_p, tmp_p, final_p)) in staged.iter().enumerate() {
+        if !Path::new(final_p).exists() && fs::rename(tmp_p, final_p).is_ok() {
+            committed.push((*orig_p, *final_p));
         } else {
-            // Best-effort restore original path if target conflicted
-            if let Some(orig) = tmp_p.split(".zrust_tmp_").next() {
-                let _ = fs::rename(&tmp_p, orig);
-            }
+            failure_at = Some(idx);
+            break;
         }
     }
-    renamed_count
+
+    if let Some(fail_idx) = failure_at {
+        // Restore committed entries via temp names so cycles roll back cleanly without clobbering.
+        let mut rollback_tmps: Vec<(&str, String)> = Vec::with_capacity(committed.len());
+        for (i, (orig_p, final_p)) in committed.iter().enumerate() {
+            let rb_tmp = format!("{}.zrust_rb_{}_{}", orig_p, nonce, i);
+            if fs::rename(final_p, &rb_tmp).is_ok() {
+                rollback_tmps.push((*orig_p, rb_tmp));
+            }
+        }
+        for (orig_p, rb_tmp) in rollback_tmps {
+            let _ = fs::rename(&rb_tmp, orig_p);
+        }
+        for (orig_p, tmp_p, _) in &staged[fail_idx..] {
+            let _ = fs::rename(tmp_p, orig_p);
+        }
+        return 0;
+    }
+
+    committed.len()
 }

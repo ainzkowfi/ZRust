@@ -557,8 +557,9 @@ class ZRustEngineTest {
 
     @Test
     fun `app update manager compares semantic versions and selects release apk assets`() {
-        assertEquals("kioshiDesu/ZRust", com.example.update.AppUpdateManager.normalizeRepoSlug("https://github.com/kioshiDesu/ZRust.git"))
-        assertEquals("kioshiDesu/ZRust", com.example.update.AppUpdateManager.normalizeRepoSlug(" kioshiDesu/ZRust/ "))
+        assertEquals("ainzkowfi/ZRust", com.example.update.AppUpdateManager.DEFAULT_UPDATE_REPO)
+        assertEquals("ainzkowfi/ZRust", com.example.update.AppUpdateManager.normalizeRepoSlug("https://github.com/ainzkowfi/ZRust.git"))
+        assertEquals("ainzkowfi/ZRust", com.example.update.AppUpdateManager.normalizeRepoSlug(" ainzkowfi/ZRust/ "))
         assertNull(com.example.update.AppUpdateManager.normalizeRepoSlug("not-a-valid-repo"))
 
         assertEquals(0, com.example.update.AppUpdateManager.compareVersions("1", "v1.0.0"))
@@ -576,13 +577,13 @@ class ZRustEngineTest {
             assets = listOf(
                 com.example.update.AppUpdateManager.RawApkAsset(
                     name = "app-debug.apk",
-                    downloadUrl = "https://github.com/kioshiDesu/ZRust/releases/download/v1.2.0/app-debug.apk",
+                    downloadUrl = "https://github.com/ainzkowfi/ZRust/releases/download/v1.2.0/app-debug.apk",
                     sizeBytes = 1_000_000L,
                     sha256 = null
                 ),
                 com.example.update.AppUpdateManager.RawApkAsset(
                     name = "app-release.apk",
-                    downloadUrl = "https://github.com/kioshiDesu/ZRust/releases/download/v1.2.0/app-release.apk",
+                    downloadUrl = "https://github.com/ainzkowfi/ZRust/releases/download/v1.2.0/app-release.apk",
                     sizeBytes = 9_500_000L,
                     sha256 = shaHex
                 )
@@ -594,5 +595,16 @@ class ZRustEngineTest {
         assertEquals("app-release.apk", selected!!.name)
         assertEquals(9_500_000L, selected.sizeBytes)
         assertEquals(shaHex, selected.sha256)
+
+        val ftpsRes = FtpClientEngine.connectSession(
+            sessionId = "ftps_test",
+            host = "example.com",
+            port = 21,
+            user = "user",
+            pass = "pass",
+            passiveMode = true,
+            useFtps = true
+        )
+        assertTrue(ftpsRes.startsWith("ERROR:"))
     }
 }

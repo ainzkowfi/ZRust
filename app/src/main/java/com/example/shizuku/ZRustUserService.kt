@@ -249,6 +249,46 @@ class ZRustUserService : IZRustService.Stub {
         }
     }
 
+    override fun ftpConnect(
+        sessionId: String,
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        passiveMode: Boolean
+    ): String {
+        return if (useRustNative) {
+            NativeEngine.nativeFtpConnect(sessionId, host, port, user, pass, passiveMode)
+        } else {
+            FtpClientEngine.connectSession(sessionId, host, port, user, pass, passiveMode)
+        }
+    }
+
+    override fun ftpDisconnect(sessionId: String): Boolean {
+        return if (useRustNative) {
+            NativeEngine.nativeFtpDisconnect(sessionId)
+        } else {
+            FtpClientEngine.disconnectSession(sessionId)
+        }
+    }
+
+    override fun ftpKeepAlive(sessionId: String): Boolean {
+        return if (useRustNative) {
+            NativeEngine.nativeFtpKeepAlive(sessionId)
+        } else {
+            FtpClientEngine.keepAlive(sessionId)
+        }
+    }
+
+    override fun extractArchiveEntryToFile(
+        archivePath: String,
+        entryPath: String,
+        destDir: String,
+        fuseBypass: Boolean
+    ): Boolean {
+        return CoreArchiveEngine.extractArchive(archivePath, destDir, fuseBypass, entryPath)
+    }
+
     override fun installPackages(apkPaths: Array<String>, fuseBypass: Boolean): String {
         if (apkPaths.isEmpty()) return "ERROR: No APK files provided"
         return try {

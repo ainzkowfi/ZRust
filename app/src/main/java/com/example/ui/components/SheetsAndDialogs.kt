@@ -1,9 +1,12 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -53,6 +56,8 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -362,7 +367,7 @@ fun FolderActionSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun QuickJumpDrawerSheet(
     locations: List<QuickLocation>,
@@ -377,6 +382,8 @@ fun QuickJumpDrawerSheet(
     onConnectFtp: (FtpProfile) -> Unit,
     onAddFtp: () -> Unit,
     onEditFtp: (FtpProfile) -> Unit,
+    onDuplicateFtp: (FtpProfile) -> Unit = {},
+    onTestFtp: (FtpProfile) -> Unit = {},
     onDeleteFtp: (FtpProfile) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -557,61 +564,109 @@ fun QuickJumpDrawerSheet(
             } else {
                 ftpProfiles.forEach { profile ->
                     val isActiveFtp = activeFtpProfileId == profile.id
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .background(if (isActiveFtp) ZArchiverGreen.copy(alpha = 0.14f) else Color.Transparent)
-                            .clickable { onConnectFtp(profile) }
-                            .padding(start = 20.dp, end = 4.dp)
-                            .testTag("ftp_profile_${profile.label}"),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Router,
-                            contentDescription = profile.label,
-                            tint = if (isActiveFtp) ZArchiverGreen else TextCodeBlue,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = profile.label,
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    color = if (isActiveFtp) ZArchiverGreen else TextPrimary,
-                                    fontWeight = if (isActiveFtp) FontWeight.SemiBold else FontWeight.Normal
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${profile.username.ifBlank { "anonymous" }}@${profile.host}:${profile.port}${profile.initialPath}" +
-                                    if (profile.passiveMode) " • PASV" else " • PORT",
-                                style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(
-                            onClick = { onEditFtp(profile) },
-                            modifier = Modifier.testTag("edit_ftp_${profile.label}")
+                    var showFtpMenu by remember(profile.id) { mutableStateOf(false) }
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .background(if (isActiveFtp) ZArchiverGreen.copy(alpha = 0.14f) else Color.Transparent)
+                                .combinedClickable(
+                                    onClick = { onConnectFtp(profile) },
+                                    onLongClick = { showFtpMenu = true }
+                                )
+                                .padding(start = 20.dp, end = 4.dp)
+                                .testTag("ftp_profile_${profile.label}"),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Edit,
-                                contentDescription = "Edit FTP server",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
+                                imageVector = Icons.Filled.Router,
+                                contentDescription = profile.label,
+                                tint = if (isActiveFtp) ZArchiverGreen else TextCodeBlue,
+                                modifier = Modifier.size(22.dp)
                             )
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = profile.label,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        color = if (isActiveFtp) ZArchiverGreen else TextPrimary,
+                                        fontWeight = if (isActiveFtp) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${profile.username.ifBlank { "anonymous" }}@${profile.host}:${profile.port}${profile.initialPath}" +
+                                        (if (profile.passiveMode) " • PASV" else " • PORT") +
+                                        (if (profile.useFtps) " • FTPS" else ""),
+                                    style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { onEditFtp(profile) },
+                                modifier = Modifier.testTag("edit_ftp_${profile.label}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "Edit FTP server",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onDeleteFtp(profile) },
+                                modifier = Modifier.testTag("delete_ftp_${profile.label}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Delete FTP server",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
-                        IconButton(
-                            onClick = { onDeleteFtp(profile) },
-                            modifier = Modifier.testTag("delete_ftp_${profile.label}")
+                        DropdownMenu(
+                            expanded = showFtpMenu,
+                            onDismissRequest = { showFtpMenu = false },
+                            containerColor = SurfaceSheet
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Delete FTP server",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
+                            DropdownMenuItem(
+                                text = { Text("Connect", color = ZArchiverGreen) },
+                                onClick = {
+                                    showFtpMenu = false
+                                    onConnectFtp(profile)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Test Connection", color = TextCodeBlue) },
+                                onClick = {
+                                    showFtpMenu = false
+                                    onTestFtp(profile)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Edit", color = TextPrimary) },
+                                onClick = {
+                                    showFtpMenu = false
+                                    onEditFtp(profile)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Duplicate", color = AmberFolder) },
+                                onClick = {
+                                    showFtpMenu = false
+                                    onDuplicateFtp(profile)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Delete", color = DangerRed) },
+                                onClick = {
+                                    showFtpMenu = false
+                                    onDeleteFtp(profile)
+                                }
                             )
                         }
                     }
@@ -1036,9 +1091,10 @@ fun ArchiveInfoDialog(
 @Composable
 fun OperationProgressDialog(
     progress: OperationProgress,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    onMinimize: () -> Unit = {}
 ) {
-    Dialog(onDismissRequest = {}) {
+    Dialog(onDismissRequest = onMinimize) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1116,11 +1172,19 @@ fun OperationProgressDialog(
                         style = MaterialTheme.typography.labelSmall.copy(color = TextMuted)
                     )
                 }
-                TextButton(
-                    onClick = onCancel,
-                    modifier = Modifier.testTag("cancel_operation_button")
-                ) {
-                    Text("Cancel", color = DangerRed)
+                Row {
+                    TextButton(
+                        onClick = onMinimize,
+                        modifier = Modifier.testTag("minimize_operation_button")
+                    ) {
+                        Text("Background", color = ZArchiverGreen)
+                    }
+                    TextButton(
+                        onClick = onCancel,
+                        modifier = Modifier.testTag("cancel_operation_button")
+                    ) {
+                        Text("Cancel", color = DangerRed)
+                    }
                 }
             }
         }
