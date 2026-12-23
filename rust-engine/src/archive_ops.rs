@@ -172,7 +172,7 @@ fn open_tar_decoder<'a>(backing: &'a ArchiveBytes, lower: &str) -> io::Result<Bo
     } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
         Ok(Box::new(BzDecoder::new(reader)))
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        Ok(Box::new(XzReader::new(reader)))
+        Ok(Box::new(XzReader::new(reader, true)))
     } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
         let dec = ruzstd::decoding::StreamingDecoder::new(reader).map_err(to_io_err)?;
         Ok(Box::new(dec))
@@ -631,7 +631,7 @@ pub fn extract_archive(archive_path: &str, dest_dir: &str) -> io::Result<()> {
             let mut dec = BzDecoder::new(reader);
             copy_with_progress(&mut dec, &mut out)
         } else if lower.ends_with(".xz") {
-            let mut dec = XzReader::new(reader);
+            let mut dec = XzReader::new(reader, true);
             copy_with_progress(&mut dec, &mut out)
         } else if lower.ends_with(".zst") {
             let mut dec = ruzstd::decoding::StreamingDecoder::new(reader).map_err(to_io_err)?;
@@ -678,11 +678,6 @@ fn extract_rar_archive(archive_path: &str, dest_root: &Path) -> io::Result<()> {
     let total_bytes: u64 = members.iter().map(|(_, _, _, sz)| *sz).sum();
     let total_files: u64 = members.iter().filter(|(_, _, is_dir, _)| !*is_dir).count() as u64;
     GLOBAL_PROGRESS.reset(total_bytes.max(meta.len()), total_files.max(1));
-    let options = unrar_rs::ExtractOptions {
-        verify: true,
-        password: None,
-        restore_owners: false,
-    };
     for (idx, rel_name, is_dir, size) in members {
         if GLOBAL_PROGRESS.is_cancelled() {
             GLOBAL_PROGRESS.finish(false);
@@ -698,7 +693,9 @@ fn extract_rar_archive(archive_path: &str, dest_root: &Path) -> io::Result<()> {
                 fs::create_dir_all(parent)?;
             }
             archive
-                .extract_member_to_file(idx, &options, None, &target)
+                .by_index(idx)
+                .map_err(to_io_err)?
+                .unpack_to(&target)
                 .map_err(to_io_err)?;
             GLOBAL_PROGRESS.add_bytes(size);
             GLOBAL_PROGRESS.inc_file();
