@@ -438,7 +438,7 @@ pub fn extract_archive(archive_path: &str, dest_dir: &str) -> io::Result<()> {
         if result.is_ok() && !fallback_metas.is_empty() {
             let mut zip = zip::ZipArchive::new(backing.reader_from_start()).map_err(to_io_err)?;
             let mut buf = [0u8; IO_BUF_BYTES];
-            for meta in fallback_metas {
+            'fallback: for meta in fallback_metas {
                 if GLOBAL_PROGRESS.is_cancelled() {
                     result = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
                     break;
@@ -456,7 +456,7 @@ pub fn extract_archive(archive_path: &str, dest_dir: &str) -> io::Result<()> {
                             drop(out_file);
                             let _ = fs::remove_file(&meta.out_path);
                             result = Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
-                            break;
+                            break 'fallback;
                         }
                         let n = entry.read(&mut buf)?;
                         if n == 0 {
@@ -464,9 +464,6 @@ pub fn extract_archive(archive_path: &str, dest_dir: &str) -> io::Result<()> {
                         }
                         out_file.write_all(&buf[..n])?;
                         GLOBAL_PROGRESS.add_bytes(n as u64);
-                    }
-                    if result.is_err() {
-                        break;
                     }
                     out_file.flush()?;
                     GLOBAL_PROGRESS.inc_file();
